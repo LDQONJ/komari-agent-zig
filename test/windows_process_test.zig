@@ -10,11 +10,14 @@ test "windows native piped process captures shell output" {
         &.{ "powershell.exe", "-NoLogo", "-NoProfile", "-Command", "[Console]::Out.Write('terminal-pipe-ok')" },
         null,
     );
-    errdefer compat.terminateWindowsProcess(child.process.process, 1);
     defer {
         child.stdin.close(std.Options.debug_io);
         child.stdout.close(std.Options.debug_io);
         compat.closeWindowsProcessHandles(&child.process);
+    }
+    errdefer {
+        compat.terminateWindowsProcess(child.process.process, 1);
+        _ = compat.waitWindowsProcess(child.process.process, 2000);
     }
 
     var reader_buf: [1024]u8 = undefined;

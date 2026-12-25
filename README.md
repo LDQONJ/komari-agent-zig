@@ -1,228 +1,117 @@
 # komari-zig-agent
 
-Zig 版 `komari-agent`，目标是直接替换原 Go agent，并保持 Komari 现有协议、上报字段、任务、Ping、Web SSH、自更新等行为兼容。
+基于 Zig 编写的轻量级 [Komari](https://github.com/komari-monitor/komari) 监控 Agent。支持系统指标采集、网络 Ping 探测、Web SSH 与远程命令执行。**Web SSH 与远程命令执行默认开启**，兼容现有安装（不包含远程文件管理功能）。
 
-## 项目看板
+[![Build](https://img.shields.io/github/actions/workflow/status/LDQONJ/komari-agent-zig/build.yml?branch=main&label=build&logo=githubactions&logoColor=white)](https://github.com/LDQONJ/komari-agent-zig/actions/workflows/build.yml?query=branch%3Amain)
+[![Latest Release](https://img.shields.io/github/v/release/LDQONJ/komari-agent-zig?display_name=tag&sort=semver)](https://github.com/LDQONJ/komari-agent-zig/releases/latest)
+[![Total Downloads](https://img.shields.io/github/downloads/LDQONJ/komari-agent-zig/total?label=downloads)](https://github.com/LDQONJ/komari-agent-zig/releases)
+![Zig](https://img.shields.io/badge/Zig-0.16.0-f7a41d?logo=zig&logoColor=white)
+![License](https://img.shields.io/github/license/luodaoyi/komari-zig-agent)
 
-<p>
-  <a href="https://github.com/LDQONJ/komari-agent-zig/actions/workflows/build.yml?query=branch%3Amain"><img alt="Build" src="https://img.shields.io/github/actions/workflow/status/LDQONJ/komari-agent-zig/build.yml?branch=main&label=build&logo=githubactions&logoColor=white" /></a>
-  <a href="https://github.com/LDQONJ/komari-agent-zig/actions/workflows/build.yml?query=branch%3Amain"><img alt="Coverage Gate" src="https://img.shields.io/github/actions/workflow/status/LDQONJ/komari-agent-zig/build.yml?branch=main&label=coverage%20100%25%20gate&logo=codecov&logoColor=white" /></a>
-  <a href="https://github.com/LDQONJ/komari-agent-zig/actions/workflows/release.yml"><img alt="Release Workflow" src="https://img.shields.io/github/actions/workflow/status/LDQONJ/komari-agent-zig/release.yml?label=release&logo=githubactions&logoColor=white" /></a>
-  <a href="https://github.com/LDQONJ/komari-agent-zig/releases/latest"><img alt="Latest Release" src="https://img.shields.io/github/v/release/LDQONJ/komari-agent-zig?display_name=tag&sort=semver" /></a>
-  <a href="https://github.com/LDQONJ/komari-agent-zig/releases"><img alt="Release Date" src="https://img.shields.io/github/release-date/LDQONJ/komari-agent-zig" /></a>
-  <a href="https://github.com/LDQONJ/komari-agent-zig/releases"><img alt="Total Downloads" src="https://img.shields.io/github/downloads/LDQONJ/komari-agent-zig/total?label=release%20downloads" /></a>
-  <a href="https://github.com/LDQONJ/komari-agent-zig/stargazers"><img alt="Stars" src="https://img.shields.io/github/stars/LDQONJ/komari-agent-zig?style=flat" /></a>
-  <a href="https://github.com/LDQONJ/komari-agent-zig/issues"><img alt="Issues" src="https://img.shields.io/github/issues/LDQONJ/komari-agent-zig" /></a>
-</p>
+## 核心特性
 
-<p>
-  <img alt="Systems" src="https://img.shields.io/badge/systems-Linux%20%7C%20FreeBSD%20%7C%20macOS%20%7C%20Windows-2ea043" />
-  <img alt="Linux Architectures" src="https://img.shields.io/badge/Linux%20arch-11%20targets-0969da" />
-  <img alt="Release Assets" src="https://img.shields.io/badge/release%20assets-20%20binaries-8250df" />
-  <img alt="Distro Matrix" src="https://img.shields.io/badge/distro%20matrix-Debian%2FUbuntu%2FKali%2FRedHat%2FOpenWrt%2FRPiOS%2FSynology-1f883d" />
-  <img alt="Security" src="https://img.shields.io/badge/security-SHA256SUMS%20%2B%20rollback-a371f7" />
-  <img alt="Zig" src="https://img.shields.io/badge/Zig-0.16.0-f7a41d?logo=zig&logoColor=white" />
-</p>
+- **轻量低占用**：无 GC 运行时与冗余依赖，`linux-amd64` `ReleaseSmall` 单静态二进制体积轻量，适合小内存 VPS、OpenWrt 及低功耗 ARM/MIPS 设备。
+- **远程访问配置**：Web SSH 与远程命令执行默认开启。可通过 `--disable-web-ssh`、`AGENT_DISABLE_WEB_SSH=true` 或 JSON `"disable_web_ssh": true` 关闭。配置优先级为 `JSON 配置 > 环境变量 > CLI 参数 > 默认值`。显式布尔值无效或为空时按关闭处理，同一层的环境变量或 JSON 键冲突时也按关闭处理。安装、替换与自更新均强制校验 `SHA256SUMS`。
+- **协议与配置兼容**：兼容 Komari v1 / v2 上报协议，支持 Linux Web SSH 断线恢复（需 Komari Server `>= 1.6.2`）、自动发现、HTTP/HTTPS 代理、自定义 DNS/IP、Cloudflare Access、GPU 指标采集与月流量统计。
+- **跨平台构建**：本仓库精简发布 4 个目标产物（`windows` / `linux` × `amd64` / `arm64`）。
 
-这些 SVG 徽章由 GitHub Actions 与 Shields.io 按仓库实时状态生成；构建、覆盖率门禁、Release、下载量、Star、Issue 会随仓库变化自动更新。
+## 快速开始
 
-## 状态
+### 首次安装
 
-- 功能兼容：官方 Go agent `1.2.60` 的启动参数、配置来源、BasicInfo、Report WebSocket、任务执行、Ping、Web SSH、自动发现、代理、自定义 DNS/IP、自更新、安装和替换脚本均已实现；继续保留可选 Cloudflare Access 凭据支持。
-- 上游增量：已吸收 `Snapshot-2607270914` 的非 root systemd user 安装和 Windows NVIDIA 详细 GPU 指标，并继续支持更早加入的 Linux `loong64` 构建与安装。
-- NVIDIA 温度保留小数：启用 GPU 上报前，服务端需先升级至 `1.6.2` 或其他已包含浮点温度支持的版本（上游 `komari-monitor/komari#710`）。旧版整数解码器无法接收小数温度，可能拒绝整份报告；请先升级服务端，暂不能升级时保持 GPU 上报关闭。整数温度仍输出整数 JSON；负数、不可用或非有限温度按 `0` 回退。暂不支持自动协商服务端能力，升级本 agent 不会升级服务端。
-- 支持系统：Linux、FreeBSD、macOS、Windows；Linux 覆盖 Debian/Ubuntu/Kali、Fedora/CentOS Stream/Rocky/Alma、OpenWrt、Raspberry Pi OS profile、Synology DSM profile。
-- Release 资产：自动构建 20 个二进制，其中 Linux 11 架构：`amd64`、`arm64`、`386`、`arm`、`mips`、`mipsel`、`mips64`、`mips64el`、`riscv64`、`s390x`、`loong64`。
-- 自动化测试：Ubuntu、macOS、Windows 原生单测；Debian/Ubuntu/Kali 和红帽系容器单测；FreeBSD VM 单测；OpenWrt、Raspberry Pi OS、Synology DSM profile 与主流 Linux 发行版 agent 启动烟测；Linux 多架构 QEMU agent 启动烟测。
-- 测试覆盖率：GitHub Actions 使用 kcov 强制 `100.00%` 行覆盖率门槛。
-- 安全情况：Release 产物生成 `SHA256SUMS`；安装、替换、纯二进制更新、自更新均校验下载内容；下载、校验或预检失败不会覆盖原二进制；CI 使用固定版本 Zig 与固定哈希下载，主要 GitHub actions 固定到提交 SHA。
-- 功能兼容：100% 全部实现；旧 checklist 已移除，后续以 CI 与 Release 验收为准。
-- Zig：0.16.0。
-- 服务端原项目：`komari-monitor/komari`，仓库地址 <https://github.com/komari-monitor/komari>。
-- Agent 兼容目标：`komari-monitor/komari-agent` 协议，原 Agent 仓库 <https://github.com/komari-monitor/komari-agent>。
-- 发布仓库：`LDQONJ/komari-agent-zig`。
-- 自更新：检查本仓库 GitHub Release，不再下载原 Go 仓库版本。
+**Linux（systemd / OpenWrt 等系统服务）：**
 
-## 相较官方 Go Agent 的优势
+```sh
+curl -fsSL https://raw.githubusercontent.com/LDQONJ/komari-agent-zig/main/install.sh | sudo sh -s -- -e 'https://komari.example.com' -t 'YOUR_AGENT_TOKEN'
+```
 
-- 更省资源：linux-amd64 二进制约小 12 倍；常驻 RSS 实测约 1.2 MB，适合小内存 VPS、OpenWrt、ARM/MIPS 设备。
-- 更快上报：Linux 热路径主要读 `/proc` 与原生 syscall；FreeBSD/macOS 已去除采样中的固定 1 秒阻塞；上报间隔不再被采样等待拖长。
-- 更稳运行：WebSocket 写入加锁并分块 mask；服务端任务设并发上限，避免 ping、exec、terminal 任务过多压垮 agent。
-- 更安全更新：安装、替换、纯二进制更新、自更新均校验 SHA256；自更新流式落盘后校验，失败不覆盖原二进制；替换失败可回滚。
-- 更适合国内网络：安装、替换、纯二进制更新、自更新支持 GitHub 代理池，可显式指定代理，减少国内机器拉取失败。
-- 更广兼容：保持官方 Go agent 参数和 Komari 协议兼容，同时发布 Linux 11 架构及 Windows、FreeBSD、macOS 资产。
-- 更严测试：CI 覆盖多发行版、多架构、FreeBSD、OpenWrt/RPiOS/Synology profile，单测覆盖率门禁为 `100.00%`。
-- 更低运维风险：Release 产物有 `SHA256SUMS`，CI 固定 Zig 版本与下载哈希，脚本先预检二进制再替换服务。
+**Windows（管理员 PowerShell）：**
 
-## 性能对比
+```powershell
+Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/LDQONJ/komari-agent-zig/main/install.ps1' -OutFile '.\install.ps1'
+.\install.ps1 -e 'https://komari.example.com' -t 'YOUR_AGENT_TOKEN'
+```
 
-测试环境：
+> 如需锁定指定版本，可追加 `--install-version vX.Y.Z`。
 
-- 系统：Debian Linux 6.1 x86_64。
-- Go 版：官方 `komari-monitor/komari-agent` 1.2.13，linux-amd64。
-- Zig 版：本仓库 ReleaseSmall，linux-amd64。
-- 两者使用同一 Komari 配置。Go 版测试时关闭自更新，避免测试过程中切换版本。
+### 一键替换原 Go Agent
 
-| 指标 | 原 Go agent | Zig agent | 结果 |
-| --- | ---: | ---: | --- |
-| linux-amd64 二进制大小 | 8,585,378 B | 702,488 B | Zig 约小 12.2 倍 |
-| 常驻 RSS | 17,828 KB | 约 1,196 KB | Zig 约低 93% |
-| systemd 当前内存记账 | 未记录 | 约 644 KB | 低于 1 MB |
-| 私有脏页 | 未记录 | 约 504 KB | 堆与可写私有页很低 |
-| 线程数 | 9 | 4 | Zig 更少 |
-| CPU | 约 0.6% | 约 0.1% | Zig 更低 |
-
-结论：
-
-- Zig 版 `ps` RSS 已约 1.2 MB；systemd 当前内存记账低于 1 MB。
-- CPU 没有靠降低上报频率换取；采样等待、WebSocket 上报节奏和协议字段保持不变。
-- 上报 JSON、月流量采样、`/proc` 热路径已尽量改为栈缓冲，减少重复堆申请。
-- 二进制体积明显小，适合 OpenWrt、小内存 VPS、低端 ARM/MIPS 设备。
-
-## 一键替换原 Go Agent
-
-已经装了默认服务名为 `komari-agent` 的官方 Go Agent？直接执行下面一条命令即可替换为 Zig 版。原有的面板地址、Token 和上报间隔都会保留，无需重新配置。
+已安装官方 `komari-agent` 时，可直接替换为 Zig 版并保留原有面板地址、Token 与上报配置（脚本校验 SHA256 与二进制预检后再替换，不保留旧二进制备份）：
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/LDQONJ/komari-agent-zig/main/replace.sh | sudo sh
 ```
 
-国内网络无法访问 GitHub 时，使用 jsDelivr CDN：
+国内网络可使用 jsDelivr CDN：
 
 ```sh
 curl -fsSL https://cdn.jsdelivr.net/gh/LDQONJ/komari-agent-zig@main/replace.sh | sudo sh
 ```
 
-脚本会自动识别 CPU 架构，下载匹配的 Release，校验 `SHA256SUMS` 并执行二进制预检，替换后重启原服务。不备份原 Agent，也不自动回滚：下载、校验或预检失败时原 Agent 保持不变；替换后启动或健康检查失败则报错退出，保留新二进制。
+### 更新已有 Zig Agent
 
-安装脚本（`install.sh` / `install.ps1`）和 `update-binary.sh` 同样不保留原 Agent 备份。脚本不会清理以往版本遗留的备份文件。
-
-> 适用于 Linux 和 OpenWrt 的已有 Go Agent 安装。自定义服务名、Windows、首次安装、指定版本或自定义路径等高级场景，请查看脚本参数或 GitHub Release。
-
-## 自更新
-
-Agent 启动后会检查：
-
-```text
-https://api.github.com/repos/LDQONJ/komari-agent-zig/releases/latest
+```sh
+curl -fsSL https://raw.githubusercontent.com/LDQONJ/komari-agent-zig/main/update-binary.sh | sudo sh
 ```
 
-若发现更高版本，会下载与当前平台匹配的资产，例如：
+> 自定义服务名或二进制路径可传 `--service` / `--binary`；锁定版本可传 `--version vX.Y.Z`。
 
-```text
-komari-agent-linux-amd64
-komari-agent-linux-arm64
-komari-agent-linux-386
-komari-agent-linux-arm
-komari-agent-linux-mips
-komari-agent-linux-mipsel
-komari-agent-linux-mips64
-komari-agent-linux-mips64el
-komari-agent-linux-riscv64
-komari-agent-linux-s390x
-komari-agent-linux-loong64
-komari-agent-freebsd-amd64
-komari-agent-freebsd-arm64
-komari-agent-freebsd-386
-komari-agent-freebsd-arm
-komari-agent-darwin-amd64
-komari-agent-darwin-arm64
-komari-agent-windows-amd64.exe
-komari-agent-windows-arm64.exe
-komari-agent-windows-386.exe
-```
+## 常用参数与子命令
 
-自更新同样优先直连 GitHub；Release API、二进制资产、`SHA256SUMS` 任一步直连失败，都会按内置代理池回退。可用 `KOMARI_GITHUB_PROXIES` 覆盖代理池，多个代理可用空格、逗号或分号分隔：
+| 参数 / 子命令 | 说明 |
+| --- | --- |
+| `-e`, `--endpoint` | Komari 面板地址 |
+| `-t`, `--token` | 节点 Token |
+| `--auto-discovery` | 自动发现注册密钥 |
+| `-i`, `--interval` | 实时状态上报间隔（秒，默认 `3`） |
+| `--info-report-interval` | 基础硬件信息上报间隔（分钟，默认 `5`） |
+| `--protocol-version` | 上报协议版本（`1` 或 `2`，默认 `2`） |
+| `--gpu` | 开启 GPU 信息与温度采集 |
+| `--month-rotate` | 月流量统计重置日（`1`–`31`，`0` 为关闭） |
+| `--include-nics` / `--exclude-nics` | 指定或排除统计的网卡列表（逗号分隔） |
+| `--include-mountpoint` | 指定监控的磁盘挂载点（逗号分隔） |
+| `--custom-dns` | 自定义 DNS 服务器地址 |
+| `--ignore-unsafe-cert` | 忽略自签名或异常 TLS 证书 |
+| `--enable-web-ssh` | 兼容别名，显式开启 Web SSH 与远程命令执行 |
+| `--disable-web-ssh` | 关闭默认开启的 Web SSH 与远程命令执行 |
+| `--disable-auto-update` | 禁用 Agent 启动与后台自更新 |
+| `list-disk` / `check-mem` | 查看磁盘分区或内存统计模式诊断输出 |
+
+> **提示**：开启 `--gpu` 上报 NVIDIA 小数温度时，需搭配 Komari Server `>= 1.6.2`。
+
+## 自更新与网络代理
+
+Agent 默认定时检查 `LDQONJ/komari-agent-zig` 最新 Release 并校验签名摘要；直连 GitHub 失败时自动回退内置代理池。可通过环境变量自定义代理池（支持空格、逗号或分号分隔）：
 
 ```sh
 KOMARI_GITHUB_PROXIES="https://gh.llkk.cc https://gh-proxy.com https://ghproxy.net"
 ```
 
-下载完成后会校验 GitHub Release API 的 `digest`；若 API 未返回 digest，则使用同 Release 的 `SHA256SUMS`。校验失败不会替换本机二进制。
+## 从源码构建与测试
 
-可用参数关闭自更新：
-
-```sh
---disable-auto-update
-```
-
-## 构建
-
-本机构建：
+需要 **Zig 0.16.0**：
 
 ```sh
+# 本机优化构建
 zig build -Doptimize=ReleaseSmall -Dversion=dev
-```
 
-构建指定平台：
+# 交叉编译静态 Linux amd64 二进制
+zig build -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSmall -Dversion=dev
 
-```sh
-zig build -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSmall -Dversion=v0.1.6
-```
-
-全平台构建：
-
-```sh
+# 全平台构建
 ./build_all.sh
+
+# 运行单元测试
+zig build test
 ```
 
-Windows PowerShell：
-
-```powershell
-.\build_all.ps1
-```
-
-## 注释与文档
-
-生产源码的注释覆盖率已纳入仓库门槛，统计范围为 `src/**/*.zig`，排除 `*_test.zig`，要求至少 `80%` 的源码文件带有 Zig 文档注释 `//!` 或 `///`。细则见 `docs/code-comments.md`。
-
-本地可直接执行：
-
-```sh
-python3 scripts/check_comment_coverage.py src 80
-```
-
-## Release CI/CD
-
-自动发布有两种方式：
-
-1. 推送 tag：
-
-```sh
-git tag -a v0.1.6 -m "Release v0.1.6"
-git push origin v0.1.6
-```
-
-2. GitHub Actions 手动发布：
-
-```text
-Actions -> Release -> Run workflow -> 输入 v0.1.6 或 0.1.6
-```
-
-Action 会自动：
-
-- 规范化 tag 为 `vX.Y.Z`。
-- 手动触发时创建并推送 tag。
-- 编译 Linux 11 架构、FreeBSD、macOS、Windows 多平台二进制。
-- 创建 GitHub Release。
-- 上传所有 Release 资产。
-- 生成并上传 `SHA256SUMS`，供安装脚本、替换脚本和 Agent 自更新校验下载内容。
+> 排查问题需保留崩溃堆栈与调试符号时，可添加 `-Dcrash-trace=true`。
 
 ## Star History
 
-<a href="https://github.com/LDQONJ/komari-agent-zig/tree/star-history">
-  <img alt="Star History Chart" src="https://raw.githubusercontent.com/LDQONJ/komari-agent-zig/star-history/star-history.svg" />
-</a>
+[![Star History Chart](https://raw.githubusercontent.com/LDQONJ/komari-agent-zig/star-history/star-history.svg)](https://github.com/LDQONJ/komari-agent-zig/tree/star-history)
 
-图表由仓库自身的 GitHub Actions 每日更新；历史数据和 SVG 保存在独立的 `star-history` 分支，不依赖第三方图表服务。
+## 相关项目
 
-## 验证
-
-```sh
-zig build test
-zig build -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSmall
-zig build -Dtarget=s390x-linux-musl -Doptimize=ReleaseSmall
-zig build -Dtarget=loongarch64-linux-musl -Doptimize=ReleaseSmall
-zig build -Dtarget=x86_64-freebsd -Doptimize=ReleaseSmall
-zig build -Dtarget=aarch64-macos -Doptimize=ReleaseSmall
-```
+- 服务端：[komari-monitor/komari](https://github.com/komari-monitor/komari)
+- 原版 Go Agent：[komari-monitor/komari-agent](https://github.com/komari-monitor/komari-agent)

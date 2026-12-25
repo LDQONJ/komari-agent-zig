@@ -30,11 +30,6 @@ pub fn allocTaskResultJson(allocator: std.mem.Allocator, task_id: []const u8, re
     return out.toOwnedSlice();
 }
 
-pub fn runCommand(allocator: std.mem.Allocator, command: []const u8) ![]const u8 {
-    const result = try runCommandDetailed(allocator, command);
-    return result.output;
-}
-
 pub fn runCommandWithRunner(allocator: std.mem.Allocator, command: []const u8, runner: CommandRunner) ![]const u8 {
     const result = try runCommandDetailedWithRunner(allocator, command, runner);
     return result.output;
@@ -42,21 +37,20 @@ pub fn runCommandWithRunner(allocator: std.mem.Allocator, command: []const u8, r
 
 pub fn runCommandDetailed(allocator: std.mem.Allocator, command: []const u8) !CommandResult {
     if (command.len == 0) return .{ .output = try allocator.dupe(u8, "No command provided"), .exit_code = 0 };
-    if (builtin.os.tag == .windows) {
-        return runCommandDetailedWindows(allocator, command) catch |err| switch (err) {
-            error.StreamTooLong => return .{
-                .output = try std.fmt.allocPrint(allocator, "Command output exceeded {d} bytes", .{max_command_output_bytes}),
-                .exit_code = -1,
-            },
-            else => return err,
-        };
-    }
-    return runCommandDetailedPosix(allocator, command) catch |err| switch (err) {
-        error.StreamTooLong => return .{
-            .output = try std.fmt.allocPrint(allocator, "Command output exceeded {d} bytes", .{max_command_output_bytes}),
-            .exit_code = -1,
-        },
-        else => return err,
+    const result = if (builtin.os.tag == .windows)
+        runCommandDetailedWindows(allocator, command)
+    else
+        runCommandDetailedPosix(allocator, command);
+    return result catch |err| switch (err) {
+        error.StreamTooLong => streamTooLongResult(allocator),
+        else => err,
+    };
+}
+
+fn streamTooLongResult(allocator: std.mem.Allocator) !CommandResult {
+    return .{
+        .output = try std.fmt.allocPrint(allocator, "Command output exceeded {d} bytes", .{max_command_output_bytes}),
+        .exit_code = -1,
     };
 }
 
@@ -68,35 +62,66 @@ fn runCommandDetailedWindows(allocator: std.mem.Allocator, command: []const u8) 
         work_allocator.free(script_path);
     }
 
-    const result = try compat.runOutputWindows(work_allocator, &.{ "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script_path }, max_command_output_bytes);
-    defer work_allocator.free(result.stdout);
+    const io = std.Options.debug_io;
+    var child = try compat.spawnWindowsInheritStdin(
+        work_allocator,
+        &.{ "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script_path },
+        null,
+    );
+    defer child.stdout.close(io);
+    defer compat.closeWindowsProcessHandles(&child.process);
 
+    var child_reaped = false;
+    errdefer if (!child_reaped) {
+        compat.terminateWindowsProcess(child.process.process, 1);
+        _ = compat.waitWindowsProcess(child.process.process, 2000);
+    };
+
+    var out = std.Io.Writer.Allocating.init(allocator);
+    defer out.deinit();
+    var normalizer: CrlfNormalizer = .{};
+    var total: usize = 0;
+    var buf: [8192]u8 = undefined;
+    while (true) {
+        const n = child.stdout.readStreaming(io, &.{&buf}) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return err,
+        };
+        try writeCommandOutputChunk(&out, &normalizer, &total, buf[0..n]);
+    }
+    try normalizer.finish(&out.writer);
+
+    if (!compat.waitWindowsProcess(child.process.process, std.math.maxInt(u32))) return error.CommandFailed;
+    child_reaped = true;
+    const exit_code = try child.process.exitCode();
     return .{
-        .output = try normalizeCommandOutput(allocator, result.stdout),
-        .exit_code = exitCode(result.term),
+        .output = try out.toOwnedSlice(),
+        .exit_code = exit_code,
     };
 }
 
 fn runCommandDetailedPosix(allocator: std.mem.Allocator, command: []const u8) !CommandResult {
     const fds = try compat.pipe();
-    errdefer {
-        compat.closeFd(fds[0]);
-        compat.closeFd(fds[1]);
-    }
+    var out_read: ?std.posix.fd_t = fds[0];
+    var out_write: ?std.posix.fd_t = fds[1];
+    defer if (out_read) |fd| compat.closeFd(fd);
+    defer if (out_write) |fd| compat.closeFd(fd);
+
     const stdin_fds = try compat.pipe();
-    errdefer {
-        compat.closeFd(stdin_fds[0]);
-        compat.closeFd(stdin_fds[1]);
-    }
+    var in_read: ?std.posix.fd_t = stdin_fds[0];
+    var in_write: ?std.posix.fd_t = stdin_fds[1];
+    defer if (in_read) |fd| compat.closeFd(fd);
+    defer if (in_write) |fd| compat.closeFd(fd);
+
     const pid = try compat.fork();
     if (pid == 0) {
-        compat.closeFd(fds[0]);
-        compat.closeFd(stdin_fds[1]);
-        compat.dup2(stdin_fds[0], 0) catch std.process.exit(127);
-        compat.dup2(fds[1], 1) catch std.process.exit(127);
-        compat.dup2(fds[1], 2) catch std.process.exit(127);
-        compat.closeFd(stdin_fds[0]);
-        compat.closeFd(fds[1]);
+        compat.closeFd(out_read.?);
+        compat.closeFd(in_write.?);
+        compat.dup2(in_read.?, 0) catch std.process.exit(127);
+        compat.dup2(out_write.?, 1) catch std.process.exit(127);
+        compat.dup2(out_write.?, 2) catch std.process.exit(127);
+        compat.closeFd(in_read.?);
+        compat.closeFd(out_write.?);
         const shell: [:0]const u8 = "/bin/sh";
         const env_path: [:0]const u8 = "PATH=" ++ safe_command_path;
         const arg_s: [:0]const u8 = "-s";
@@ -104,50 +129,67 @@ fn runCommandDetailedPosix(allocator: std.mem.Allocator, command: []const u8) !C
         const envp = [_:null]?[*:0]const u8{env_path.ptr};
         compat.execveZ(shell.ptr, &argv, &envp) catch std.process.exit(127);
     }
-    compat.closeFd(stdin_fds[0]);
-    compat.closeFd(fds[1]);
+
+    var child_reaped = false;
+    errdefer if (!child_reaped) {
+        compat.killChild(pid);
+        _ = compat.waitPid(pid, 0) catch {};
+    };
+
+    compat.closeFd(in_read.?);
+    in_read = null;
+    compat.closeFd(out_write.?);
+    out_write = null;
+
     const stdin_payload = try std.fmt.allocPrint(allocator, "PATH={s}; export PATH\n{s}\n", .{ safe_command_path, command });
     defer allocator.free(stdin_payload);
-    writeAllFd(stdin_fds[1], stdin_payload) catch |err| {
-        compat.closeFd(stdin_fds[1]);
-        return err;
-    };
-    compat.closeFd(stdin_fds[1]);
+    try writeAllFd(in_write.?, stdin_payload);
+    compat.closeFd(in_write.?);
+    in_write = null;
+
     var out = std.Io.Writer.Allocating.init(allocator);
     errdefer out.deinit();
+    var normalizer: CrlfNormalizer = .{};
     var total: usize = 0;
     var buf: [8192]u8 = undefined;
     while (true) {
-        const n = try std.posix.read(fds[0], &buf);
+        const n = try std.posix.read(out_read.?, &buf);
         if (n == 0) break;
-        if (total + n > max_command_output_bytes) return error.StreamTooLong;
-        try out.writer.writeAll(buf[0..n]);
-        total += n;
+        try writeCommandOutputChunk(&out, &normalizer, &total, buf[0..n]);
     }
-    compat.closeFd(fds[0]);
+    try normalizer.finish(&out.writer);
+    compat.closeFd(out_read.?);
+    out_read = null;
+
     const waited = try compat.waitPid(pid, 0);
-    const raw = try out.toOwnedSlice();
-    defer allocator.free(raw);
+    child_reaped = true;
     return .{
-        .output = try normalizeCommandOutput(allocator, raw),
+        .output = try out.toOwnedSlice(),
         .exit_code = exitCodeFromStatus(waited.status),
     };
 }
 
-pub const CommandRunner = *const fn (std.mem.Allocator, *std.process.Environ.Map, []const u8) anyerror!std.process.RunResult;
+fn writeCommandOutputChunk(
+    out: *std.Io.Writer.Allocating,
+    normalizer: *CrlfNormalizer,
+    total: *usize,
+    chunk: []const u8,
+) !void {
+    total.* += chunk.len;
+    if (total.* > max_command_output_bytes) return error.StreamTooLong;
 
-fn realCommandRunner(allocator: std.mem.Allocator, env: *std.process.Environ.Map, command: []const u8) !std.process.RunResult {
-    const work_allocator = std.heap.smp_allocator;
-    const script = try std.fmt.allocPrint(work_allocator, "exec 2>&1\n{s}\n", .{command});
-    defer work_allocator.free(script);
-    const output = try compat.runOutputWithStdin(work_allocator, &.{ "/bin/sh", "-s" }, env, script, max_command_output_bytes);
-    defer work_allocator.free(output.stdout);
-    return .{
-        .stdout = try allocator.dupe(u8, output.stdout),
-        .stderr = try allocator.dupe(u8, ""),
-        .term = output.term,
-    };
+    // Reserve space for raw bytes, including any CR held by the normalizer.
+    const needed = out.writer.end + chunk.len + @intFromBool(normalizer.pending_cr);
+    if (needed > out.writer.buffer.len) {
+        const grown = @max(needed, @max(@as(usize, 8192), out.writer.buffer.len *| 2));
+        try out.ensureTotalCapacityPrecise(@min(max_command_output_bytes, grown));
+    }
+    try normalizer.writeChunk(&out.writer, chunk);
 }
+
+pub const writeCommandOutputChunkForTest = writeCommandOutputChunk;
+
+pub const CommandRunner = *const fn (std.mem.Allocator, *std.process.Environ.Map, []const u8) anyerror!std.process.RunResult;
 
 pub fn runCommandDetailedWithRunner(allocator: std.mem.Allocator, command: []const u8, runner: CommandRunner) !CommandResult {
     if (command.len == 0) return .{ .output = try allocator.dupe(u8, "No command provided"), .exit_code = 0 };
@@ -155,18 +197,22 @@ pub fn runCommandDetailedWithRunner(allocator: std.mem.Allocator, command: []con
     defer env.deinit();
     if (builtin.os.tag != .windows) try env.put("PATH", safe_command_path);
     const result = runner(allocator, &env, command) catch |err| switch (err) {
-        error.StreamTooLong => return .{
-            .output = try std.fmt.allocPrint(allocator, "Command output exceeded {d} bytes", .{max_command_output_bytes}),
-            .exit_code = -1,
-        },
+        error.StreamTooLong => return streamTooLongResult(allocator),
         else => return err,
     };
     defer allocator.free(result.stdout);
     defer allocator.free(result.stderr);
-    const merged = try std.mem.concat(allocator, u8, &.{ result.stdout, if (result.stderr.len > 0) "\n" else "", result.stderr });
-    defer allocator.free(merged);
+    const separator = if (result.stderr.len > 0) "\n" else "";
+    const capacity = result.stdout.len + separator.len + result.stderr.len;
+    var out = try std.Io.Writer.Allocating.initCapacity(allocator, capacity);
+    defer out.deinit();
+    var normalizer: CrlfNormalizer = .{};
+    try normalizer.writeChunk(&out.writer, result.stdout);
+    try normalizer.writeChunk(&out.writer, separator);
+    try normalizer.writeChunk(&out.writer, result.stderr);
+    try normalizer.finish(&out.writer);
     return .{
-        .output = try normalizeCommandOutput(allocator, merged),
+        .output = try out.toOwnedSlice(),
         .exit_code = exitCode(result.term),
     };
 }
@@ -185,7 +231,8 @@ pub fn uploadExecResult(allocator: std.mem.Allocator, cfg: anytype, protocol_ver
         // Go agent 1.5+ / Komari 1.5+: agent.taskResult over POST /api/clients/v2/rpc.
         const rpc = try v2.allocTaskResultNotification(allocator, task_id, result.output, result.exit_code, finished);
         defer allocator.free(rpc);
-        if (postV2Rpc(allocator, cfg, rpc)) |_| {
+        if (http.postV2Rpc(allocator, cfg, rpc)) |response| {
+            allocator.free(response);
             return;
         } else |err| switch (err) {
             // Komari 1.2-1.4 speak v2 but reject agent.taskResult; they still serve the legacy endpoint.
@@ -198,17 +245,6 @@ pub fn uploadExecResult(allocator: std.mem.Allocator, cfg: anytype, protocol_ver
     const url = try http.taskResultUrl(allocator, cfg.endpoint, cfg.token);
     defer allocator.free(url);
     try http.postJson(allocator, url, payload, cfg);
-}
-
-fn postV2Rpc(allocator: std.mem.Allocator, cfg: anytype, payload: []const u8) !void {
-    const body = try http.maybeGzip(allocator, payload, !cfg.disable_compression);
-    defer allocator.free(body.body);
-    var headers = http.Headers{};
-    if (body.compressed) headers.content_encoding = "gzip";
-    const url = try http.v2RpcUrl(allocator, cfg.endpoint, cfg.token);
-    defer allocator.free(url);
-    const response = try http.postJsonReadAuthHeaders(allocator, url, body.body, cfg, "", headers);
-    allocator.free(response);
 }
 
 pub fn disabledRemoteControlResult(allocator: std.mem.Allocator) !CommandResult {
@@ -225,19 +261,42 @@ pub fn commandFailureResult(allocator: std.mem.Allocator, err: anyerror) !Comman
     };
 }
 
-pub fn normalizeCommandOutput(allocator: std.mem.Allocator, output: []const u8) ![]const u8 {
-    var normalized: std.ArrayList(u8) = .empty;
-    defer normalized.deinit(allocator);
-    var i: usize = 0;
-    while (i < output.len) : (i += 1) {
-        if (output[i] == '\r' and i + 1 < output.len and output[i + 1] == '\n') {
-            try normalized.append(allocator, '\n');
-            i += 1;
-        } else {
-            try normalized.append(allocator, output[i]);
+/// Replaces CRLF pairs with LF while retaining bare CR bytes.
+pub const CrlfNormalizer = struct {
+    pending_cr: bool = false,
+
+    /// Writes a chunk, holding its final CR until the next byte is known.
+    pub fn writeChunk(self: *CrlfNormalizer, writer: anytype, chunk: []const u8) !void {
+        if (chunk.len == 0) return;
+        if (self.pending_cr and chunk[0] != '\n') try writer.writeByte('\r');
+
+        const trailing_cr = chunk[chunk.len - 1] == '\r';
+        var remaining = chunk[0 .. chunk.len - @intFromBool(trailing_cr)];
+        while (std.mem.indexOf(u8, remaining, "\r\n")) |index| {
+            try writer.writeAll(remaining[0..index]);
+            remaining = remaining[index + 1 ..];
         }
+        try writer.writeAll(remaining);
+        self.pending_cr = trailing_cr;
     }
-    return normalized.toOwnedSlice(allocator);
+
+    /// Flushes a bare CR at the end of the stream.
+    pub fn finish(self: *CrlfNormalizer, writer: anytype) !void {
+        if (!self.pending_cr) return;
+        try writer.writeByte('\r');
+        self.pending_cr = false;
+    }
+};
+
+pub fn normalizeCommandOutput(allocator: std.mem.Allocator, output: []const u8) ![]const u8 {
+    if (std.mem.indexOf(u8, output, "\r\n") == null) return allocator.dupe(u8, output);
+
+    var out = try std.Io.Writer.Allocating.initCapacity(allocator, output.len);
+    defer out.deinit();
+    var normalizer: CrlfNormalizer = .{};
+    try normalizer.writeChunk(&out.writer, output);
+    try normalizer.finish(&out.writer);
+    return out.toOwnedSlice();
 }
 
 fn createWindowsTaskScript(allocator: std.mem.Allocator, command: []const u8) ![]const u8 {
@@ -298,30 +357,12 @@ fn windowsFallbackTempDir() []const u8 {
 fn writeAllFd(fd: std.posix.fd_t, bytes: []const u8) !void {
     var offset: usize = 0;
     while (offset < bytes.len) {
-        const written = writeFdOnce(fd, bytes[offset..]) catch |err| switch (err) {
+        const written = compat.writeFdOnce(fd, bytes[offset..]) catch |err| switch (err) {
             error.Interrupted => continue,
             else => return err,
         };
         offset += written;
     }
-}
-
-fn writeFdOnce(fd: std.posix.fd_t, bytes: []const u8) !usize {
-    if (comptime builtin.os.tag == .linux and !builtin.link_libc) {
-        const rc = std.os.linux.write(@intCast(fd), bytes.ptr, bytes.len);
-        return switch (std.os.linux.errno(rc)) {
-            .SUCCESS => rc,
-            .INTR => error.Interrupted,
-            else => error.WriteFailed,
-        };
-    }
-    const rc = std.c.write(@intCast(fd), bytes.ptr, bytes.len);
-    if (rc < 0) {
-        const err = @as(std.posix.E, @enumFromInt(std.c._errno().*));
-        if (err == .INTR) return error.Interrupted;
-        return error.WriteFailed;
-    }
-    return @intCast(rc);
 }
 
 fn exitCode(term: std.process.Child.Term) i32 {
@@ -344,7 +385,7 @@ pub fn utcNow(allocator: std.mem.Allocator) ![]const u8 {
 }
 
 pub fn utcFromTimestamp(allocator: std.mem.Allocator, timestamp: i64) ![]const u8 {
-    const date = civilFromTimestamp(timestamp);
+    const date = compat.civilFromTimestamp(timestamp);
     const seconds_of_day = @mod(timestamp, std.time.s_per_day);
     const hour = @divFloor(seconds_of_day, 3600);
     const minute = @divFloor(@mod(seconds_of_day, 3600), 60);
@@ -361,21 +402,4 @@ pub fn utcFromTimestamp(allocator: std.mem.Allocator, timestamp: i64) ![]const u
             @as(u8, @intCast(second)),
         },
     );
-}
-
-const CivilDate = struct { year: i32, month: i32, day: i32 };
-
-fn civilFromTimestamp(timestamp: i64) CivilDate {
-    const days = @divFloor(timestamp, std.time.s_per_day);
-    const z = days + 719468;
-    const era = @divFloor(z, 146097);
-    const doe: i32 = @intCast(z - era * 146097);
-    const yoe = @divFloor(doe - @divFloor(doe, 1460) + @divFloor(doe, 36524) - @divFloor(doe, 146096), 365);
-    var year: i32 = @intCast(yoe + era * 400);
-    const doy = doe - (365 * yoe + @divFloor(yoe, 4) - @divFloor(yoe, 100));
-    const mp = @divFloor(5 * doy + 2, 153);
-    const day = doy - @divFloor(153 * mp + 2, 5) + 1;
-    const month = mp + @as(i32, if (mp < 10) 3 else -9);
-    year += if (month <= 2) 1 else 0;
-    return .{ .year = year, .month = month, .day = day };
 }

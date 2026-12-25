@@ -6,21 +6,18 @@ pub fn build(b: *std.Build) void {
     const version = b.option([]const u8, "version", "agent version") orelse "0.0.1";
     const coverage = b.option(bool, "coverage", "Run tests through kcov") orelse false;
     const coverage_dir = b.option([]const u8, "coverage-dir", "kcov output directory") orelse "zig-out/coverage";
-    const zigpty_module = if (target.result.os.tag == .linux or target.result.os.tag == .macos) blk: {
-        const mod = b.createModule(.{
-            .root_source_file = b.path("src/third_party/zigpty/lib.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        });
-        if (target.result.os.tag == .linux and target.result.abi != .musl and target.result.abi != .musleabi) {
-            mod.linkSystemLibrary("util", .{});
-        }
-        break :blk mod;
-    } else null;
+    const crash_trace = b.option(bool, "crash-trace", "Keep debug symbols, unwind tables, and crash stack traces") orelse (optimize == .Debug);
+    const enable_crash_trace = crash_trace and !(target.result.os.tag == .freebsd and target.result.cpu.arch == .x86);
+    const crash_trace_options: CrashTraceOptions = .{
+        .strip = !enable_crash_trace,
+        .unwind_tables = if (enable_crash_trace) std.builtin.UnwindTables.sync else std.builtin.UnwindTables.none,
+        .omit_frame_pointer = !enable_crash_trace,
+        .error_tracing = enable_crash_trace,
+    };
 
     const opts = b.addOptions();
     opts.addOption([]const u8, "version", version);
+    opts.addOption(bool, "crash_trace", enable_crash_trace);
     const runtime_module = b.createModule(.{
         .root_source_file = b.path("src/runtime.zig"),
         .target = target,
@@ -42,75 +39,39 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    const enable_crash_trace = !(target.result.os.tag == .freebsd and target.result.cpu.arch == .x86);
-    const crash_trace_options = .{
-        .strip = false,
-        .unwind_tables = if (enable_crash_trace) std.builtin.UnwindTables.sync else std.builtin.UnwindTables.none,
-        .omit_frame_pointer = !enable_crash_trace,
-        .error_tracing = enable_crash_trace,
-    };
+    const zigpty_module = createZigptyModule(b, target, optimize, null);
+    const exe_zigpty_module = createZigptyModule(b, target, optimize, crash_trace_options);
+
+    const exe_runtime = createExeModule(b, "src/runtime.zig", target, optimize, crash_trace_options);
+    const exe_compat = createExeModule(b, "src/compat.zig", target, optimize, crash_trace_options);
+    exe_compat.addImport("runtime", exe_runtime);
+    const exe_net = createExeModule(b, "src/net.zig", target, optimize, crash_trace_options);
+    const exe_debug = createExeModule(b, "src/protocol/debug.zig", target, optimize, crash_trace_options);
 
     const exe = b.addExecutable(.{
         .name = "komari-agent",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/main.zig"),
-            .target = target,
-            .optimize = optimize,
-            .strip = crash_trace_options.strip,
-            .unwind_tables = crash_trace_options.unwind_tables,
-            .omit_frame_pointer = crash_trace_options.omit_frame_pointer,
-            .error_tracing = crash_trace_options.error_tracing,
-        }),
+        .root_module = createExeModule(b, "src/main.zig", target, optimize, crash_trace_options),
     });
     exe.root_module.addOptions("build_options", opts);
-    exe.root_module.addImport("runtime", runtime_module);
-    if (zigpty_module) |mod| exe.root_module.addImport("zigpty", mod);
-    addCompatImports(exe.root_module, compat_module, net_module);
-    exe.root_module.addImport("debug", debug_module);
+    exe.root_module.addImport("runtime", exe_runtime);
+    if (exe_zigpty_module) |mod| exe.root_module.addImport("zigpty", mod);
+    addCompatImports(exe.root_module, exe_compat, exe_net);
+    exe.root_module.addImport("debug", exe_debug);
     if (target.result.os.tag == .linux or target.result.os.tag == .freebsd or target.result.os.tag == .macos) {
         exe.root_module.linkSystemLibrary("c", .{});
     }
+    linkPtyUtilIfNeeded(exe.root_module, target);
     if (target.result.os.tag == .windows) {
         exe.root_module.linkSystemLibrary("advapi32", .{});
         exe.root_module.linkSystemLibrary("iphlpapi", .{});
     }
-    if (target.result.os.tag == .linux and target.result.abi != .musl and target.result.abi != .musleabi) {
-        exe.root_module.linkSystemLibrary("util", .{});
-    }
-    if (target.result.os.tag == .freebsd) {
-        exe.root_module.linkSystemLibrary("util", .{});
-    }
-    const exe_idna = b.createModule(.{
-        .root_source_file = b.path("src/idna.zig"),
-        .target = target,
-        .optimize = optimize,
-        .strip = crash_trace_options.strip,
-        .unwind_tables = crash_trace_options.unwind_tables,
-        .omit_frame_pointer = crash_trace_options.omit_frame_pointer,
-        .error_tracing = crash_trace_options.error_tracing,
-    });
-    const exe_dns = b.createModule(.{
-        .root_source_file = b.path("src/dns.zig"),
-        .target = target,
-        .optimize = optimize,
-        .strip = crash_trace_options.strip,
-        .unwind_tables = crash_trace_options.unwind_tables,
-        .omit_frame_pointer = crash_trace_options.omit_frame_pointer,
-        .error_tracing = crash_trace_options.error_tracing,
-    });
-    addCompatImports(exe_dns, compat_module, net_module);
+    const exe_idna = createExeModule(b, "src/idna.zig", target, optimize, crash_trace_options);
+    const exe_dns = createExeModule(b, "src/dns.zig", target, optimize, crash_trace_options);
+    addCompatImports(exe_dns, exe_compat, exe_net);
     exe.root_module.addImport("idna", exe_idna);
     exe.root_module.addImport("dns", exe_dns);
-    const exe_report_netstatic = b.createModule(.{
-        .root_source_file = b.path("src/report/netstatic.zig"),
-        .target = target,
-        .optimize = optimize,
-        .strip = crash_trace_options.strip,
-        .unwind_tables = crash_trace_options.unwind_tables,
-        .omit_frame_pointer = crash_trace_options.omit_frame_pointer,
-        .error_tracing = crash_trace_options.error_tracing,
-    });
-    addCompatImports(exe_report_netstatic, compat_module, net_module);
+    const exe_report_netstatic = createExeModule(b, "src/report/netstatic.zig", target, optimize, crash_trace_options);
+    addCompatImports(exe_report_netstatic, exe_compat, exe_net);
     exe.root_module.addImport("report_netstatic", exe_report_netstatic);
     b.installArtifact(exe);
 
@@ -132,6 +93,7 @@ pub fn build(b: *std.Build) void {
         "test/basic_info_flow_test.zig",
         "test/linux_basic_info_test.zig",
         "test/freebsd_basic_info_test.zig",
+        "test/darwin_basic_info_test.zig",
         "src/platform/gpu.zig",
         "test/windows_provider_test.zig",
         "test/disk_filter_test.zig",
@@ -154,10 +116,36 @@ pub fn build(b: *std.Build) void {
         "test/update_test.zig",
     };
     for (test_paths) |test_path| {
-        addTest(b, test_step, test_path, target, optimize, opts, version_module, compat_module, net_module, debug_module, coverage, coverage_dir);
+        addTest(b, test_step, test_path, target, optimize, opts, version_module, compat_module, net_module, debug_module, zigpty_module, coverage, coverage_dir);
     }
     addStandaloneV2Test(b, test_step, "basic_info_v2_test.zig", target, optimize, opts, compat_module, net_module, debug_module, zigpty_module);
     addStandaloneV2Test(b, test_step, "report_ws_v2_test.zig", target, optimize, opts, compat_module, net_module, debug_module, zigpty_module);
+    addStandaloneV2Test(b, test_step, "src/smokeping_test.zig", target, optimize, opts, compat_module, net_module, debug_module, zigpty_module);
+}
+
+const CrashTraceOptions = struct {
+    strip: bool,
+    unwind_tables: std.builtin.UnwindTables,
+    omit_frame_pointer: bool,
+    error_tracing: bool,
+};
+
+fn createExeModule(
+    b: *std.Build,
+    path: []const u8,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    crash_trace_options: CrashTraceOptions,
+) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path(path),
+        .target = target,
+        .optimize = optimize,
+        .strip = crash_trace_options.strip,
+        .unwind_tables = crash_trace_options.unwind_tables,
+        .omit_frame_pointer = crash_trace_options.omit_frame_pointer,
+        .error_tracing = crash_trace_options.error_tracing,
+    });
 }
 
 fn addCompatImports(module: *std.Build.Module, compat_module: *std.Build.Module, net_module: *std.Build.Module) void {
@@ -176,6 +164,7 @@ fn addTest(
     compat_module: *std.Build.Module,
     net_module: *std.Build.Module,
     debug_module: *std.Build.Module,
+    zigpty_module: ?*std.Build.Module,
     coverage: bool,
     coverage_dir: []const u8,
 ) void {
@@ -187,6 +176,7 @@ fn addTest(
         }),
     });
     tests.root_module.addOptions("build_options", opts);
+    if (zigpty_module) |mod| tests.root_module.addImport("zigpty", mod);
     addCompatImports(tests.root_module, compat_module, net_module);
     tests.root_module.addImport("debug", debug_module);
     // Match the shipped binaries, which always link libc. Without this the suite runs
@@ -196,6 +186,7 @@ fn addTest(
     if (target.result.os.tag != .windows) {
         tests.root_module.link_libc = true;
     }
+    linkPtyUtilIfNeeded(tests.root_module, target);
     const report_netstatic = b.createModule(.{
         .root_source_file = b.path("src/report/netstatic.zig"),
         .target = target,
@@ -205,6 +196,16 @@ fn addTest(
     if (target.result.os.tag == .windows) {
         tests.root_module.linkSystemLibrary("advapi32", .{});
         tests.root_module.linkSystemLibrary("iphlpapi", .{});
+        const platform_windows = b.createModule(.{
+            .root_source_file = b.path("src/platform/windows.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        addCompatImports(platform_windows, compat_module, net_module);
+        platform_windows.addImport("debug", debug_module);
+        platform_windows.addImport("report_netstatic", report_netstatic);
+        tests.root_module.addImport("platform_windows", platform_windows);
+
         const platform_provider = b.createModule(.{
             .root_source_file = b.path("src/platform/provider.zig"),
             .target = target,
@@ -214,6 +215,19 @@ fn addTest(
         platform_provider.addImport("debug", debug_module);
         platform_provider.addImport("report_netstatic", report_netstatic);
         tests.root_module.addImport("platform_provider", platform_provider);
+
+        // Route shared files to a single module when testing both entry points.
+        platform_provider.addImport("windows.zig", platform_windows);
+        for ([_][]const u8{ "common.zig", "gpu.zig" }) |file| {
+            const shared = b.createModule(.{
+                .root_source_file = b.path(b.fmt("src/platform/{s}", .{file})),
+                .target = target,
+                .optimize = optimize,
+            });
+            shared.addImport("compat", compat_module);
+            platform_windows.addImport(file, shared);
+            platform_provider.addImport(file, shared);
+        }
     }
     tests.root_module.addImport("version", version_module);
     tests.root_module.addImport("thread_stacks", b.createModule(.{
@@ -299,6 +313,15 @@ fn addTest(
     platform_freebsd.addImport("debug", debug_module);
     platform_freebsd.addImport("report_netstatic", report_netstatic);
     tests.root_module.addImport("platform_freebsd", platform_freebsd);
+    const platform_darwin = b.createModule(.{
+        .root_source_file = b.path("src/platform/darwin.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    addCompatImports(platform_darwin, compat_module, net_module);
+    platform_darwin.addImport("debug", debug_module);
+    platform_darwin.addImport("report_netstatic", report_netstatic);
+    tests.root_module.addImport("platform_darwin", platform_darwin);
     const protocol_task = b.createModule(.{
         .root_source_file = b.path("src/protocol/task.zig"),
         .target = target,
@@ -400,6 +423,7 @@ fn addStandaloneV2Test(
         }),
     });
     tests.root_module.addOptions("build_options", opts);
+    if (zigpty_module) |mod| tests.root_module.addImport("zigpty", mod);
     addCompatImports(tests.root_module, compat_module, net_module);
     tests.root_module.addImport("debug", debug_module);
     const idna_module = b.createModule(.{
@@ -422,7 +446,7 @@ fn addStandaloneV2Test(
     });
     addCompatImports(report_netstatic, compat_module, net_module);
     tests.root_module.addImport("report_netstatic", report_netstatic);
-    if (zigpty_module) |mod| tests.root_module.addImport("zigpty", mod);
+    linkPtyUtilIfNeeded(tests.root_module, target);
     if (target.result.os.tag == .windows) {
         tests.root_module.linkSystemLibrary("advapi32", .{});
         tests.root_module.linkSystemLibrary("iphlpapi", .{});
@@ -432,8 +456,37 @@ fn addStandaloneV2Test(
     test_step.dependOn(&run_tests.step);
 }
 
+fn linkPtyUtilIfNeeded(module: *std.Build.Module, target: std.Build.ResolvedTarget) void {
+    if ((target.result.os.tag == .linux and !target.result.abi.isMusl()) or
+        target.result.os.tag == .freebsd)
+    {
+        module.linkSystemLibrary("util", .{});
+    }
+}
+
+fn createZigptyModule(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    crash_trace_options: ?CrashTraceOptions,
+) ?*std.Build.Module {
+    if (target.result.os.tag != .linux and target.result.os.tag != .macos) return null;
+    const mod = if (crash_trace_options) |ct|
+        createExeModule(b, "src/third_party/zigpty/lib.zig", target, optimize, ct)
+    else
+        b.createModule(.{
+            .root_source_file = b.path("src/third_party/zigpty/lib.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+    mod.link_libc = true;
+    linkPtyUtilIfNeeded(mod, target);
+    return mod;
+}
+
 fn isCoverageTest(test_path: []const u8) bool {
-    return std.mem.eql(u8, test_path, "test/coverage_test.zig");
+    return std.mem.eql(u8, test_path, "test/coverage_test.zig") or
+        std.mem.eql(u8, test_path, "test/darwin_basic_info_test.zig");
 }
 
 fn coverageOutputPath(b: *std.Build, coverage_dir: []const u8, test_path: []const u8) []const u8 {

@@ -6,6 +6,8 @@ const version = @import("version.zig");
 const compat = @import("compat");
 const thread_stacks = @import("thread_stacks.zig");
 
+const max_state_bytes = 64 * 1024;
+
 /// Self-update flow with release lookup, checksum validation, and rollback.
 pub const repo = version.repo;
 pub const default_github_proxies = [_][]const u8{
@@ -116,7 +118,7 @@ pub fn recoverPendingUpdate(allocator: std.mem.Allocator) !void {
     const state_path = try pendingStatePath(allocator, exe);
     defer allocator.free(state_path);
 
-    const state_body = readSmallFile(allocator, state_path) catch |err| switch (err) {
+    const state_body = compat.readFileAlloc(allocator, state_path, max_state_bytes) catch |err| switch (err) {
         error.FileNotFound => return,
         else => return err,
     };
@@ -181,7 +183,7 @@ pub fn confirmPendingUpdate(allocator: std.mem.Allocator) !bool {
     defer allocator.free(exe);
     const state_path = try pendingStatePath(allocator, exe);
     defer allocator.free(state_path);
-    const state_body = readSmallFile(allocator, state_path) catch |err| switch (err) {
+    const state_body = compat.readFileAlloc(allocator, state_path, max_state_bytes) catch |err| switch (err) {
         error.FileNotFound => return true,
         else => return err,
     };
@@ -199,9 +201,11 @@ pub fn confirmPendingUpdate(allocator: std.mem.Allocator) !bool {
 }
 
 pub fn checkAndUpdate(allocator: std.mem.Allocator, cfg: config.Config) !void {
-    const release_url = try releaseApiUrl(allocator);
-    defer allocator.free(release_url);
-    const release = try downloadGithubUrlUnchecked(allocator, release_url, cfg);
+    const api = try releaseApiConfig(allocator);
+    defer allocator.free(api.url);
+    var update_cfg = cfg;
+    if (!api.custom) update_cfg.ignore_unsafe_cert = false;
+    const release = try downloadGithubUrlUnchecked(allocator, api.url, update_cfg);
     defer allocator.free(release);
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, release, .{});
     defer parsed.deinit();
@@ -213,18 +217,21 @@ pub fn checkAndUpdate(allocator: std.mem.Allocator, cfg: config.Config) !void {
     defer allocator.free(wanted);
     const asset = findAsset(parsed.value.object, wanted) orelse return;
     const sums_url = findAssetUrl(parsed.value.object, "SHA256SUMS");
-    try downloadAndReplace(allocator, asset.url, cfg, tag, wanted, asset.digest, sums_url);
+    try downloadAndReplace(allocator, asset.url, update_cfg, tag, wanted, asset.digest, sums_url);
 }
 
-fn releaseApiUrl(allocator: std.mem.Allocator) ![]const u8 {
+fn releaseApiConfig(allocator: std.mem.Allocator) !struct { url: []const u8, custom: bool } {
     if (compat.getEnvVarOwned(allocator, "KOMARI_RELEASE_API_URL")) |value| {
-        if (value.len != 0) return value;
+        if (value.len != 0) return .{ .url = value, .custom = true };
         allocator.free(value);
     } else |err| switch (err) {
         error.EnvironmentVariableMissing => {},
         else => return err,
     }
-    return allocator.dupe(u8, "https://api.github.com/repos/" ++ repo ++ "/releases/latest");
+    return .{
+        .url = try allocator.dupe(u8, "https://api.github.com/repos/" ++ repo ++ "/releases/latest"),
+        .custom = false,
+    };
 }
 
 fn releaseApiUrlFromEnvValue(allocator: std.mem.Allocator, value: []const u8) ![]const u8 {
@@ -242,7 +249,7 @@ pub fn startBackground(allocator: std.mem.Allocator, cfg: config.Config) void {
 
 fn updateLoop(allocator: std.mem.Allocator, cfg: config.Config) void {
     while (true) {
-        compat.sleep(6 * 60 * 60 * std.time.ns_per_s);
+        if (compat.waitShutdownMs(6 * 60 * 60 * std.time.ms_per_s)) return;
         // Keep honoring the pending marker inside the loop so an unconfirmed
         // replacement cannot chain into another update before it proves healthy.
         if (!canCheckForUpdates(hasPendingUpdate(allocator))) continue;
@@ -299,7 +306,7 @@ fn downloadAndReplace(
         logUpdateStageError("preflight", err);
         if (preflightErrorIsFatal(err)) return err;
     };
-    try copyFileAbsolute(exe, backup);
+    try compat.copyFileAbsolute(exe, backup, compat.executable_file_permissions);
     errdefer deleteFileIgnoreMissing(backup);
     try writePendingStateFile(allocator, state_path, .{
         .previous_version = version.current,
@@ -334,23 +341,44 @@ fn downloadReleaseAssetToFile(allocator: std.mem.Allocator, url: []const u8, cfg
 }
 
 fn downloadGithubUrlUnchecked(allocator: std.mem.Allocator, url: []const u8, cfg: config.Config) ![]u8 {
-    if (githubReleaseAssetUrl(url)) {
-        if (try tryDownloadGithubUrlViaProxies(allocator, url, cfg)) |body| return body;
-    }
-    if (http.getReadCfg(allocator, url, cfg)) |body| return body else |last_err| {
-        if (try tryDownloadGithubUrlViaProxies(allocator, url, cfg)) |body| return body;
-        return last_err;
-    }
+    return downloadGithubWithFallback(
+        []u8,
+        allocator,
+        url,
+        .{cfg},
+        http.getReadCfg,
+        tryDownloadGithubUrlViaProxies,
+    );
 }
 
 fn downloadGithubUrlToFileUnchecked(allocator: std.mem.Allocator, url: []const u8, cfg: config.Config, file: std.Io.File) ![32]u8 {
+    return downloadGithubWithFallback(
+        [32]u8,
+        allocator,
+        url,
+        .{ cfg, file },
+        http.getToFileSha256Cfg,
+        tryDownloadGithubUrlToFileViaProxies,
+    );
+}
+
+fn downloadGithubWithFallback(
+    comptime Result: type,
+    allocator: std.mem.Allocator,
+    url: []const u8,
+    extra_args: anytype,
+    comptime direct: anytype,
+    comptime proxies: anytype,
+) !Result {
+    const args = .{ allocator, url } ++ extra_args;
     if (githubReleaseAssetUrl(url)) {
-        if (try tryDownloadGithubUrlToFileViaProxies(allocator, url, cfg, file)) |digest| return digest;
+        if (try @call(.auto, proxies, args)) |result| return result;
+        return @call(.auto, direct, args);
     }
-    if (http.getToFileSha256Cfg(allocator, url, cfg, file)) |digest| return digest else |last_err| {
-        if (try tryDownloadGithubUrlToFileViaProxies(allocator, url, cfg, file)) |digest| return digest;
-        return last_err;
-    }
+    return @call(.auto, direct, args) catch |direct_err| {
+        if (try @call(.auto, proxies, args)) |result| return result;
+        return direct_err;
+    };
 }
 
 fn tryDownloadGithubUrlViaProxies(allocator: std.mem.Allocator, url: []const u8, cfg: config.Config) !?[]u8 {
@@ -459,6 +487,8 @@ pub fn checksumFromSums(sums: []const u8, asset_name: []const u8) ?[]const u8 {
 pub fn githubReleaseAssetUrlForTest(url: []const u8) bool {
     return githubReleaseAssetUrl(url);
 }
+
+pub const downloadGithubWithFallbackForTest = downloadGithubWithFallback;
 
 pub fn downloadGithubUrlToFileViaProxyListForTest(allocator: std.mem.Allocator, url: []const u8, file: std.Io.File, proxies: []const []const u8) !?[32]u8 {
     return tryDownloadGithubUrlToFileViaProxyList(allocator, url, config.Config{}, file, proxies);
@@ -616,14 +646,6 @@ fn writePendingStateFile(allocator: std.mem.Allocator, path: []const u8, state: 
     var file = try compat.createFileAbsolute(path, .{ .truncate = true, .permissions = compat.private_file_permissions });
     defer file.close(std.Options.debug_io);
     try file.writeStreamingAll(std.Options.debug_io, body);
-}
-
-fn readSmallFile(allocator: std.mem.Allocator, path: []const u8) ![]const u8 {
-    return compat.readFileAlloc(allocator, path, 64 * 1024);
-}
-
-fn copyFileAbsolute(src: []const u8, dst: []const u8) !void {
-    try compat.copyFileAbsolute(src, dst, compat.executable_file_permissions);
 }
 
 fn runBinaryPreflight(allocator: std.mem.Allocator, path: []const u8) !void {

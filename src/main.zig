@@ -10,18 +10,20 @@ const ip = @import("protocol/ip.zig");
 const netstatic = @import("report_netstatic");
 const net = @import("net");
 const ping = @import("protocol/ping.zig");
+const smokeping = @import("protocol/smokeping.zig");
 const report_ws = @import("protocol/report_ws.zig");
 const v2_state = @import("protocol/v2_state.zig");
 const update = @import("update.zig");
 const version = @import("version.zig");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const compat = @import("compat");
 const runtime = @import("runtime");
 const thread_stacks = @import("thread_stacks.zig");
 
 /// Agent entrypoint that wires config, reporting, updates, and shutdown.
 pub const std_options: std.Options = .{
-    .enable_segfault_handler = !(builtin.os.tag == .freebsd and builtin.cpu.arch == .x86),
+    .enable_segfault_handler = build_options.crash_trace,
     .unexpected_error_tracing = false,
 };
 
@@ -29,11 +31,22 @@ var shutdown_requested = std.atomic.Value(bool).init(false);
 var netstatic_active = std.atomic.Value(bool).init(false);
 
 pub fn main(init: std.process.Init.Minimal) !void {
+    runAgent(init) catch |err| switch (err) {
+        error.ShutdownRequested => {},
+        else => return err,
+    };
+}
+
+fn runAgent(init: std.process.Init.Minimal) !void {
     runtime.init(init);
     const allocator = std.heap.page_allocator;
     var config_arena = std.heap.ArenaAllocator.init(allocator);
-    defer config_arena.deinit();
+    // Detached workers can still hold config slices until the process exits.
+    var config_shared_with_workers = false;
+    defer if (!config_shared_with_workers) config_arena.deinit();
     const config_allocator = config_arena.allocator();
+    try compat.initShutdownSignal();
+    net.setShutdownWakeup(compat.shutdownReadFd(), compat.isShutdownRequested);
     installSignalHandlers();
 
     var args_iter = try std.process.Args.Iterator.initAllocator(init.args, config_allocator);
@@ -43,6 +56,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const args = try args_list.toOwnedSlice(config_allocator);
 
     if (try runPingDiagnostic(allocator, args)) return;
+    if (try smokeping.runCliDiagnostic(allocator, args)) return;
 
     var cfg = try config.parseArgs(config_allocator, args);
     try cfg.loadEnv(config_allocator);
@@ -85,7 +99,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
     if (cfg.show_warning) return;
 
     try update.recoverPendingUpdate(allocator);
-    try autodiscovery.applyExistingToken(config_allocator, &cfg);
+    autodiscovery.applyExistingToken(config_allocator, &cfg) catch |err| {
+        if (compat.isShutdownRequested()) return error.ShutdownRequested;
+        return err;
+    };
 
     var stdout_buf: [4096]u8 = undefined;
     var stdout = compat.fileWriter(std.Io.File.stdout(), &stdout_buf);
@@ -97,16 +114,23 @@ pub fn main(init: std.process.Init.Minimal) !void {
         return;
     }
 
+    defer if (netstatic_active.load(.acquire)) netstatic.stop() catch |err| {
+        std.log.warn("Failed to save netstatic state at shutdown: {s}", .{@errorName(err)});
+    };
     if (cfg.month_rotate != 0) {
-        if (netstatic.startOrContinue()) |_| {
-            const nics = provider.interfaceList(allocator, cfg.include_nics, cfg.exclude_nics) catch &.{};
-            netstatic.setNewConfig(.{ .nics = nics }) catch |err| try stdout.print("Failed to set netstatic config: {s}\n", .{@errorName(err)});
+        const nics = listMonitoringInterfaces(allocator, cfg) catch |err| blk: {
+            try stdout.print("Failed to list netstatic interfaces: {s}\n", .{@errorName(err)});
+            break :blk &.{};
+        };
+        defer freeStringSlice(allocator, nics);
+        if (netstatic.startOrContinueWithConfig(.{ .nics = nics, .host_proc = cfg.host_proc })) |_| {
             netstatic_active.store(true, .release);
+            netstatic.save() catch |err|
+                try stdout.print("Failed to save netstatic state: {s}\n", .{@errorName(err)});
         } else |err| {
             try stdout.print("Failed to start netstatic monitoring: {s}; existing state file was not modified\n", .{@errorName(err)});
         }
     }
-    defer if (netstatic_active.load(.acquire)) netstatic.stop() catch {};
 
     if (!cfg.disable_auto_update) {
         const has_pending_update = update.hasPendingUpdate(allocator);
@@ -117,24 +141,38 @@ pub fn main(init: std.process.Init.Minimal) !void {
         // version until an operator manually restarts it.
         if (update_policy.run_startup_check) {
             update.checkAndUpdate(allocator, cfg) catch |err| {
+                if (err == error.ShutdownRequested or compat.isShutdownRequested()) {
+                    return error.ShutdownRequested;
+                }
                 try stdout.print("Auto update check failed: {s}\n", .{@errorName(err)});
             };
         }
-        if (update_policy.start_background_loop) update.startBackground(allocator, cfg);
+        if (update_policy.start_background_loop) {
+            config_shared_with_workers = true;
+            update.startBackground(allocator, cfg);
+        }
     }
 
     printMonitoringLists(allocator, cfg) catch {};
 
     if (shutdown_requested.load(.acquire)) return;
-    var startup_outcome = try runForegroundBasicInfoUpload(allocator, cfg, false, .startup);
-    startup_outcome = try refreshAutoDiscoveryAfterUnauthorized(config_allocator, &cfg, allocator, startup_outcome);
+    const initial_outcome = try runForegroundBasicInfoUpload(allocator, cfg, false, .startup);
+    const startup_outcome = try refreshAutoDiscoveryAfterUnauthorized(
+        config_allocator,
+        &cfg,
+        allocator,
+        initial_outcome,
+    );
     if (shutdown_requested.load(.acquire)) return;
+    config_shared_with_workers = true;
     startBasicInfoLoop(allocator, cfg, basic_info_flow.shouldStartBackgroundLoopImmediately(startup_outcome));
+    smokeping.startBackground(allocator, cfg);
 
     if (shutdown_requested.load(.acquire)) return;
 
     while (!shutdown_requested.load(.acquire)) {
         report_ws.loop(allocator, cfg, &shutdown_requested) catch |err| {
+            if (err == error.ShutdownRequested) break;
             try stdout.print("Report websocket exited: {s}\n", .{@errorName(err)});
         };
         if (shutdown_requested.load(.acquire)) break;
@@ -143,13 +181,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
     try stdout.writeAll("shutting down gracefully...\n");
 }
 
-
 fn refreshAutoDiscoveryAfterUnauthorized(
     config_allocator: std.mem.Allocator,
     cfg: *config.Config,
     allocator: std.mem.Allocator,
     outcome: basic_info_flow.ForegroundUploadOutcome,
 ) !basic_info_flow.ForegroundUploadOutcome {
+    if (compat.isShutdownRequested()) return error.ShutdownRequested;
     const err = switch (outcome) {
         .failure => |e| e,
         else => return outcome,
@@ -157,7 +195,10 @@ fn refreshAutoDiscoveryAfterUnauthorized(
     if (err != error.HttpUnauthorized) return outcome;
     if (cfg.auto_discovery_key.len == 0) return outcome;
     debug.log("basic info unauthorized with auto-discovery; invalidating cached token", .{});
-    try autodiscovery.invalidateAndRegister(config_allocator, cfg);
+    autodiscovery.invalidateAndRegister(config_allocator, cfg) catch |register_err| {
+        if (compat.isShutdownRequested()) return error.ShutdownRequested;
+        return register_err;
+    };
     return try runForegroundBasicInfoUpload(allocator, cfg.*, false, .startup);
 }
 
@@ -186,7 +227,17 @@ fn installSignalHandlers() void {
 
 fn handleSignal(_: std.posix.SIG) callconv(.c) void {
     shutdown_requested.store(true, .release);
-    if (!netstatic_active.load(.acquire)) std.process.exit(0);
+    compat.notifyShutdownFromSignal();
+}
+
+fn listMonitoringInterfaces(
+    allocator: std.mem.Allocator,
+    cfg: config.Config,
+) ![]const []const u8 {
+    if (builtin.os.tag == .linux and cfg.host_proc.len != 0) {
+        return netstatic.listProcNics(allocator, cfg.host_proc, cfg.include_nics, cfg.exclude_nics);
+    }
+    return provider.interfaceList(allocator, cfg.include_nics, cfg.exclude_nics);
 }
 
 fn printMonitoringLists(allocator: std.mem.Allocator, cfg: config.Config) !void {
@@ -196,7 +247,7 @@ fn printMonitoringLists(allocator: std.mem.Allocator, cfg: config.Config) !void 
     const disks = try provider.monitoringDiskList(allocator, cfg.include_mountpoints);
     defer freeStringSlice(allocator, disks);
     try printStringList(&stdout, "Monitoring Mountpoints", disks);
-    const nics = try provider.interfaceList(allocator, cfg.include_nics, cfg.exclude_nics);
+    const nics = try listMonitoringInterfaces(allocator, cfg);
     defer freeStringSlice(allocator, nics);
     try printStringList(&stdout, "Monitoring Interfaces", nics);
 }
@@ -246,7 +297,7 @@ fn uploadBasicInfoOnce(allocator: std.mem.Allocator, cfg: config.Config, allow_e
     const info_json = try basic_info.allocBasicInfoJson(scratch, info, true, true);
     try stdout.print("Basic info ready: {d} bytes\n", .{info_json.len});
     debug.log("basic info prepared: upload_bytes={d} final_ipv4={s} final_ipv6={s}", .{ info_json.len, info.ipv4, info.ipv6 });
-    try basic_info.upload(scratch, cfg, info);
+    try basic_info.uploadPrepared(scratch, cfg, info, info_json);
 }
 
 fn runForegroundBasicInfoUpload(
@@ -255,11 +306,14 @@ fn runForegroundBasicInfoUpload(
     allow_external_ip_lookup: bool,
     context: basic_info_flow.UploadContext,
 ) !basic_info_flow.ForegroundUploadOutcome {
+    if (compat.isShutdownRequested()) return error.ShutdownRequested;
     var stdout_buf: [4096]u8 = undefined;
     var stdout = compat.fileWriter(std.Io.File.stdout(), &stdout_buf);
     defer stdout.flush() catch {};
 
-    const outcome = try basic_info_flow.handleForegroundUploadResult(&stdout, context, uploadBasicInfoOnce(allocator, cfg, allow_external_ip_lookup));
+    const upload_result = uploadBasicInfoOnce(allocator, cfg, allow_external_ip_lookup);
+    if (compat.isShutdownRequested()) return error.ShutdownRequested;
+    const outcome = try basic_info_flow.handleForegroundUploadResult(&stdout, context, upload_result);
     switch (outcome) {
         .success => debug.log("basic info upload finished successfully during {s}", .{basic_info_flow.contextLabel(context)}),
         .deferred => debug.log("basic info upload deferred during {s}", .{basic_info_flow.contextLabel(context)}),
@@ -276,10 +330,11 @@ fn startBasicInfoLoop(allocator: std.mem.Allocator, cfg: config.Config, start_im
 fn basicInfoLoop(allocator: std.mem.Allocator, cfg: config.Config, start_immediately: bool) void {
     const mins: u64 = if (cfg.info_report_interval <= 0) 5 else @intCast(cfg.info_report_interval);
     var first = true;
-    while (true) {
+    while (!shutdown_requested.load(.acquire)) {
         if (!start_immediately or !first) {
-            compat.sleep(mins * 60 * std.time.ns_per_s);
+            if (compat.waitShutdownMs(mins *| (60 * std.time.ms_per_s))) return;
         }
+        if (shutdown_requested.load(.acquire)) return;
         first = false;
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
@@ -289,6 +344,7 @@ fn basicInfoLoop(allocator: std.mem.Allocator, cfg: config.Config, start_immedia
         };
         applyIpConfig(scratch, cfg, &info, true) catch {};
         basic_info.upload(scratch, cfg, info) catch |err| {
+            if (compat.isShutdownRequested()) return;
             debug.log("background basic info upload failed: {s}", .{@errorName(err)});
         };
     }

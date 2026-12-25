@@ -81,10 +81,10 @@ def make_handler(state):
                 payload = json.loads(body.decode("utf-8"))
                 if payload.get("task_id") != "exec-smoke":
                     raise ValueError("unexpected task_id")
-                if payload.get("exit_code") != -1:
+                if payload.get("exit_code") != 0:
                     raise ValueError("unexpected exit_code")
-                if "Remote control is disabled." not in payload.get("result", ""):
-                    raise ValueError("missing disabled remote control output")
+                if payload.get("result") != "No command provided":
+                    raise ValueError("missing empty command output")
                 if not payload.get("finished_at"):
                     raise ValueError("missing finished_at")
             except Exception as exc:
@@ -128,7 +128,7 @@ def make_handler(state):
             write_ws_frame(
                 self.wfile,
                 0x1,
-                json.dumps({"message": "exec", "task_id": "exec-smoke", "command": "printf e2e-task-ok"}).encode("utf-8"),
+                json.dumps({"message": "exec", "task_id": "exec-smoke", "command": ""}).encode("utf-8"),
             )
             task_sent = True
             state.task_sent = True
@@ -269,7 +269,6 @@ def main():
         "--token",
         token,
         "--disable-auto-update",
-        "--disable-web-ssh",
         "--protocol-version",
         str(args.protocol_version),
         "--max-retries",

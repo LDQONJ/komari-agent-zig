@@ -167,3 +167,161 @@ test "cache freshness is ttl bounded and rejects clock rollback" {
     try std.testing.expect(!linux.cacheFresh(1100, 1000, 100));
     try std.testing.expect(!linux.cacheFresh(999, 1000, 100));
 }
+
+test "CPU totals count guest ticks only through user and nice" {
+    const sample = linux.parseCpuStat("cpu  100 20 30 40 5 6 7 8 90 19\n") orelse
+        return error.TestUnexpectedResult;
+    try std.testing.expectEqual(216, sample.total);
+    try std.testing.expectEqual(45, sample.idle);
+    const short = linux.parseCpuStat("cpu  1 2 3 4\n") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(10, short.total);
+    try std.testing.expectEqual(4, short.idle);
+}
+
+test "Linux monitoring disks use the shortest device mount and release allocations" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkMonitoringDisks, .{});
+}
+
+fn checkMonitoringDisks(allocator: std.mem.Allocator) !void {
+    const mounts =
+        \\pool/child /data/long zfs rw 0 0
+        \\pool/root /data zfs rw 0 0
+        \\/dev/sda1 / ext4 rw 0 0
+    ;
+    const names = try linux.monitoringDiskListFromMountsForTest(allocator, mounts);
+    defer {
+        for (names) |name| allocator.free(name);
+        allocator.free(names);
+    }
+    try std.testing.expectEqual(2, names.len);
+    for ([_][]const u8{ "/data (zfs)", "/ (ext4)" }) |expected| {
+        for (names) |name| {
+            if (std.mem.eql(u8, expected, name)) break;
+        } else return error.TestUnexpectedResult;
+    }
+}
+
+test "Linux first line can be freed for both multi-line and single-line files" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var directory: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const directory_len = try tmp.dir.realPath(io, &directory);
+    const path = try std.fs.path.join(allocator, &.{ directory[0..directory_len], "input" });
+    defer allocator.free(path);
+    for ([_][]const u8{ "first\nsecond\n", "first", "first\n" }) |contents| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "input", .data = contents });
+        try std.testing.checkAllAllocationFailures(allocator, checkFirstLine, .{path});
+    }
+}
+
+fn checkFirstLine(allocator: std.mem.Allocator, path: []const u8) !void {
+    const line = try linux.readFirstLineForTest(allocator, path);
+    defer allocator.free(line);
+    try std.testing.expectEqualStrings("first", line);
+}
+
+test "combined meminfo collection matches the separate RAM and swap parsers" {
+    const contents =
+        \\MemTotal: 1000 kB
+        \\MemFree: 100 kB
+        \\Buffers: 50 kB
+        \\Cached: 150 kB
+        \\Shmem: 30 kB
+        \\SReclaimable: 70 kB
+        \\SwapTotal: 200 kB
+        \\SwapFree: 80 kB
+        \\SwapCached: 20 kB
+    ;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var directory: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const directory_len = try tmp.dir.realPath(io, &directory);
+    try tmp.dir.writeFile(io, .{ .sub_path = "meminfo", .data = contents });
+
+    for ([_]linux.MemMode{ .{}, .{ .include_cache = true }, .{ .report_raw_used = true } }) |mode| {
+        const combined = try linux.memAndSwapInfoWithOptionsForTest(.{
+            .host_proc = directory[0..directory_len],
+            .memory_include_cache = mode.include_cache,
+            .memory_report_raw_used = mode.report_raw_used,
+        });
+        try std.testing.expectEqual(linux.parseMemInfo(contents, mode), combined.ram);
+        try std.testing.expectEqual(linux.parseSwapInfo(contents), combined.swap);
+    }
+}
+
+test "GPU report cache uses separate positive and negative TTLs" {
+    const allocator = std.testing.allocator;
+    const json = "{\"models\":[\"test GPU\"]}";
+    const positive: linux.CachedGpuReportForTest = .{ .value = json, .timestamp_ms = 1000 };
+    const negative: linux.CachedGpuReportForTest = .{ .value = "", .timestamp_ms = 1000 };
+
+    const hit = (try positive.get(allocator, 5999)) orelse return error.TestUnexpectedResult;
+    defer allocator.free(hit);
+    try std.testing.expectEqualStrings(json, hit);
+    try std.testing.expect(hit.ptr != json.ptr);
+    try std.testing.expectEqual(null, try positive.get(allocator, 6000));
+
+    const empty = (try negative.get(allocator, 60_999)) orelse return error.TestUnexpectedResult;
+    defer allocator.free(empty);
+    try std.testing.expectEqualStrings("", empty);
+    try std.testing.expectEqual(null, try negative.get(allocator, 61_000));
+}
+
+test "GPU cache allocation failure preserves the cached report" {
+    const allocator = std.testing.allocator;
+    const positive: linux.CachedGpuReportForTest = .{ .value = "{}", .timestamp_ms = 1000 };
+    const negative: linux.CachedGpuReportForTest = .{ .value = "", .timestamp_ms = 1000 };
+
+    try std.testing.expectError(error.OutOfMemory, positive.get(std.testing.failing_allocator, 1001));
+    const hit = (try positive.get(allocator, 1001)) orelse return error.TestUnexpectedResult;
+    defer allocator.free(hit);
+    try std.testing.expectEqualStrings("{}", hit);
+
+    const empty = (try negative.get(std.testing.failing_allocator, 1001)) orelse
+        return error.TestUnexpectedResult;
+    std.testing.failing_allocator.free(empty);
+    try std.testing.expectEqualStrings("", empty);
+}
+
+test "GPU report caches clean absence and retries failed NVIDIA queries" {
+    const allocator = std.testing.allocator;
+    var cache: ?linux.CachedGpuReportForTest = null;
+
+    inline for (.{ "--format=csv,noheader,nounits", "--format=csv,noheader" }) |failed_format| {
+        const probe = struct {
+            fn command(gpa: std.mem.Allocator, argv: []const []const u8) anyerror![]const u8 {
+                if (!std.mem.eql(u8, argv[0], "nvidia-smi")) return error.FileNotFound;
+                if (std.mem.eql(u8, argv[2], failed_format)) return error.CommandFailed;
+                return gpa.dupe(u8, "");
+            }
+        };
+        try std.testing.expectError(error.CommandFailed, linux.gpuReportJsonForTest(
+            allocator,
+            &cache,
+            .{ .command = probe.command, .sysfs = noGpuInSysfs },
+        ));
+        try std.testing.expect(cache == null);
+    }
+
+    const value = try linux.gpuReportJsonForTest(
+        allocator,
+        &cache,
+        .{ .command = noGpuCommand, .sysfs = noGpuInSysfs },
+    );
+    defer allocator.free(value);
+    try std.testing.expectEqualStrings("", value);
+    const entry = cache orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("", entry.value);
+}
+
+fn noGpuCommand(allocator: std.mem.Allocator, argv: []const []const u8) anyerror![]const u8 {
+    if (std.mem.eql(u8, argv[0], "nvidia-smi")) return allocator.dupe(u8, "");
+    return error.FileNotFound;
+}
+
+fn noGpuInSysfs(_: std.mem.Allocator) anyerror![]const u8 {
+    return error.FileNotFound;
+}

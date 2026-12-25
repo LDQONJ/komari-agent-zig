@@ -14,6 +14,7 @@ pub const Config = struct {
     auto_discovery_key: []const u8 = "",
     disable_auto_update: bool = false,
     disable_web_ssh: bool = false,
+    disable_smokeping: bool = false,
     memory_mode_available: bool = false,
     token: []const u8 = "",
     endpoint: []const u8 = "",
@@ -54,7 +55,12 @@ pub const Config = struct {
         const object = parsed.value.object;
         try setStringJson(allocator, object, "auto_discovery_key", &self.auto_discovery_key);
         try setBoolJson(object, "disable_auto_update", &self.disable_auto_update);
-        try setBoolJson(object, "disable_web_ssh", &self.disable_web_ssh);
+        try setBoolJson(object, "disable_smokeping", &self.disable_smokeping);
+        applyFailClosedWebSshPair(
+            failClosedWebSshJson(object, "enable_web_ssh", true),
+            failClosedWebSshJson(object, "disable_web_ssh", false),
+            &self.disable_web_ssh,
+        );
         try setBoolJson(object, "memory_mode_available", &self.memory_mode_available);
         try setStringJson(allocator, object, "token", &self.token);
         try setStringJson(allocator, object, "endpoint", &self.endpoint);
@@ -94,7 +100,12 @@ pub const Config = struct {
     pub fn loadEnv(self: *Config, allocator: std.mem.Allocator) !void {
         try setStringEnv(allocator, "AGENT_AUTO_DISCOVERY_KEY", &self.auto_discovery_key);
         setBoolEnv("AGENT_DISABLE_AUTO_UPDATE", &self.disable_auto_update);
-        setBoolEnv("AGENT_DISABLE_WEB_SSH", &self.disable_web_ssh);
+        setBoolEnv("AGENT_DISABLE_SMOKEPING", &self.disable_smokeping);
+        applyFailClosedWebSshPair(
+            failClosedWebSshEnv("AGENT_ENABLE_WEB_SSH", true),
+            failClosedWebSshEnv("AGENT_DISABLE_WEB_SSH", false),
+            &self.disable_web_ssh,
+        );
         setBoolEnv("AGENT_MEMORY_MODE_AVAILABLE", &self.memory_mode_available);
         try setStringEnv(allocator, "AGENT_TOKEN", &self.token);
         try setStringEnv(allocator, "AGENT_ENDPOINT", &self.endpoint);
@@ -126,6 +137,11 @@ pub const Config = struct {
     }
 
     pub fn normalize(self: *Config) !void {
+        if (std.math.isNan(self.interval) or std.math.isInf(self.interval) or
+            self.interval * std.time.ms_per_s >= 0x1p64)
+        {
+            return error.InvalidInterval;
+        }
         if (self.protocol_version == 0) self.protocol_version = 2;
         if (self.protocol_version != 1 and self.protocol_version != 2) return error.InvalidProtocolVersion;
         if (self.prefer_ip_version.len != 0 and !std.mem.eql(u8, self.prefer_ip_version, "4") and !std.mem.eql(u8, self.prefer_ip_version, "6")) {
@@ -189,8 +205,12 @@ pub fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) !Config
             cfg.config_file = try allocator.dupe(u8, v);
         } else if (boolOptionValue(arg, "--disable-auto-update")) |v| {
             cfg.disable_auto_update = v;
-        } else if (boolOptionValue(arg, "--disable-web-ssh")) |v| {
-            cfg.disable_web_ssh = v;
+        } else if (boolOptionValue(arg, "--disable-smokeping")) |v| {
+            cfg.disable_smokeping = v;
+        } else if (optionValue(arg, "--enable-web-ssh")) |v| {
+            cfg.disable_web_ssh = parseFailClosedWebSsh(v, true);
+        } else if (optionValue(arg, "--disable-web-ssh")) |v| {
+            cfg.disable_web_ssh = parseFailClosedWebSsh(v, false);
         } else if (boolOptionValue(arg, "--ignore-unsafe-cert")) |v| {
             cfg.ignore_unsafe_cert = v;
         } else if (boolOptionValue(arg, "--memory-include-cache")) |v| {
@@ -215,6 +235,10 @@ pub fn parseArgs(allocator: std.mem.Allocator, args: []const []const u8) !Config
             if (nextValue(args, &i)) |v| cfg.auto_discovery_key = try allocator.dupe(u8, v);
         } else if (std.mem.eql(u8, arg, "--disable-auto-update")) {
             cfg.disable_auto_update = true;
+        } else if (std.mem.eql(u8, arg, "--disable-smokeping")) {
+            cfg.disable_smokeping = true;
+        } else if (std.mem.eql(u8, arg, "--enable-web-ssh")) {
+            cfg.disable_web_ssh = false;
         } else if (std.mem.eql(u8, arg, "--disable-web-ssh")) {
             cfg.disable_web_ssh = true;
         } else if (std.mem.eql(u8, arg, "-i") or std.mem.eql(u8, arg, "--interval")) {
@@ -283,7 +307,18 @@ fn boolOptionValue(arg: []const u8, name: []const u8) ?bool {
 }
 
 fn parseBool(value: []const u8) bool {
-    return std.ascii.eqlIgnoreCase(value, "true") or std.mem.eql(u8, value, "1");
+    return parseStrictBool(value) == true;
+}
+
+fn parseStrictBool(value: []const u8) ?bool {
+    if (std.ascii.eqlIgnoreCase(value, "true") or std.mem.eql(u8, value, "1")) return true;
+    if (std.ascii.eqlIgnoreCase(value, "false") or std.mem.eql(u8, value, "0")) return false;
+    return null;
+}
+
+fn parseFailClosedWebSsh(value: []const u8, is_enable: bool) bool {
+    const parsed = parseStrictBool(value) orelse return true;
+    return if (is_enable) !parsed else parsed;
 }
 
 fn nextValue(args: []const []const u8, index: *usize) ?[]const u8 {
@@ -344,12 +379,36 @@ fn setStringEnv(allocator: std.mem.Allocator, key: []const u8, out: *[]const u8)
 }
 
 fn setBoolEnv(key: []const u8, out: *bool) void {
-    var buf: [16]u8 = undefined;
     if (compat.getEnvVarOwned(std.heap.page_allocator, key)) |value| {
         defer std.heap.page_allocator.free(value);
-        const lowered = std.ascii.lowerString(&buf, value[0..@min(value.len, buf.len)]);
-        out.* = std.mem.eql(u8, lowered, "true") or std.mem.eql(u8, value, "1");
+        out.* = parseBool(value);
     } else |_| {}
+}
+
+fn applyFailClosedWebSshPair(enable_disabled: ?bool, disable_disabled: ?bool, out: *bool) void {
+    if (enable_disabled == null and disable_disabled == null) return;
+    if (enable_disabled orelse false or disable_disabled orelse false) {
+        out.* = true;
+        return;
+    }
+    out.* = false;
+}
+
+fn failClosedWebSshJson(object: std.json.ObjectMap, key: []const u8, is_enable: bool) ?bool {
+    const value = object.get(key) orelse return null;
+    return switch (value) {
+        .bool => |v| if (is_enable) !v else v,
+        else => true,
+    };
+}
+
+fn failClosedWebSshEnv(key: []const u8, is_enable: bool) ?bool {
+    const value = compat.getEnvVarOwned(std.heap.page_allocator, key) catch |err| switch (err) {
+        error.EnvironmentVariableMissing => return null,
+        else => return true,
+    };
+    defer std.heap.page_allocator.free(value);
+    return parseFailClosedWebSsh(value, is_enable);
 }
 
 fn setIntEnv(key: []const u8, out: *i32) void {

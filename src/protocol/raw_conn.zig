@@ -12,7 +12,12 @@ pub const AddressFamily = enum {
     ipv6,
 };
 
-pub const tls_ca_bundle_storage = if (std.http.Client.disable_tls) "disabled" else "per_connection";
+pub const tls_ca_bundle_storage = if (std.http.Client.disable_tls) "disabled" else "cached";
+
+const ca_bundle_ttl_ms = 600_000;
+var ca_bundle_lock: std.Io.RwLock = .init;
+var cached_ca_bundle: std.crypto.Certificate.Bundle = .empty;
+var cached_ca_bundle_loaded_ms: ?i64 = null;
 
 /// FreeBSD CA bundle files, ordered like Go crypto/x509 root_bsd.go.
 /// Zig std only tries `/etc/ssl/cert.pem` (ziglang/zig#20516), which misses
@@ -29,16 +34,22 @@ pub const freebsd_ca_cert_dir_paths = [_][]const u8{
     "/usr/local/share/certs",
 };
 
+pub const TlsBuffers = struct {
+    read_buf: [std.crypto.tls.Client.min_buffer_len]u8 = undefined,
+    write_buf: [2048]u8 = undefined,
+};
+
 pub const RawConn = struct {
     allocator: std.mem.Allocator,
     stream: net.Stream,
+    read_timeout_ms: u64,
+    write_timeout_ms: u64,
     stream_reader: net.Stream.Reader,
     stream_writer: net.Stream.Writer,
     tls_client: ?std.crypto.tls.Client = null,
+    tls_bufs: ?*TlsBuffers = null,
     socket_read_buf: [std.crypto.tls.Client.min_buffer_len]u8 = undefined,
     socket_write_buf: [std.crypto.tls.Client.min_buffer_len]u8 = undefined,
-    tls_read_buf: [std.crypto.tls.Client.min_buffer_len]u8 = undefined,
-    tls_write_buf: [std.crypto.tls.Client.min_buffer_len]u8 = undefined,
     closed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     pub fn connect(
@@ -63,7 +74,8 @@ pub const RawConn = struct {
         family: AddressFamily,
         timeout_ms: u64,
     ) !*RawConn {
-        const addrs = try dns.resolveHost(allocator, host, port, custom_dns);
+        if (compat.isShutdownRequested()) return error.ShutdownRequested;
+        const addrs = try dns.resolveHostWithTimeout(allocator, host, port, custom_dns, timeout_ms);
         defer allocator.free(addrs);
         var last_err: ?anyerror = null;
         for (addrs) |addr| {
@@ -71,6 +83,7 @@ pub const RawConn = struct {
             var addr_buf: [96]u8 = undefined;
             debug.log("tcp connect start {s}:{d} via {s} tls={}", .{ host, port, formatAddress(&addr_buf, addr), use_tls });
             return connectResolved(allocator, addr, host, use_tls, ignore_unsafe_cert, timeout_ms) catch |err| {
+                if (err == error.ShutdownRequested) return err;
                 last_err = err;
                 debug.log("tcp connect failed via {s}: {s}", .{ formatAddress(&addr_buf, addr), @errorName(err) });
                 continue;
@@ -91,7 +104,7 @@ pub const RawConn = struct {
         errdefer net.close(stream);
         var addr_buf: [96]u8 = undefined;
         debug.log("tcp connect established via {s}", .{formatAddress(&addr_buf, addr)});
-        return fromStream(allocator, stream, tls_host, use_tls, ignore_unsafe_cert);
+        return fromStreamWithTimeout(allocator, stream, tls_host, use_tls, ignore_unsafe_cert, timeout_ms);
     }
 
     pub fn fromStream(
@@ -101,51 +114,77 @@ pub const RawConn = struct {
         use_tls: bool,
         ignore_unsafe_cert: bool,
     ) !*RawConn {
+        return fromStreamWithTimeout(allocator, stream, tls_host, use_tls, ignore_unsafe_cert, 0);
+    }
+
+    fn fromStreamWithTimeout(
+        allocator: std.mem.Allocator,
+        stream: net.Stream,
+        tls_host: []const u8,
+        use_tls: bool,
+        ignore_unsafe_cert: bool,
+        timeout_ms: u64,
+    ) !*RawConn {
         const raw = try allocator.create(RawConn);
         errdefer allocator.destroy(raw);
         raw.* = .{
             .allocator = allocator,
             .stream = stream,
+            .read_timeout_ms = timeout_ms,
+            .write_timeout_ms = timeout_ms,
             .stream_reader = undefined,
             .stream_writer = undefined,
         };
-        raw.stream_reader = net.reader(raw.stream, raw.socket_read_buf[0..]);
-        raw.stream_writer = net.writer(raw.stream, raw.socket_write_buf[0..]);
+        raw.stream_reader = net.readerWithTimeout(raw.stream, &raw.socket_read_buf, &raw.read_timeout_ms);
+        raw.stream_writer = net.writerWithTimeout(raw.stream, &raw.socket_write_buf, &raw.write_timeout_ms);
         if (use_tls) try raw.startTls(tls_host, ignore_unsafe_cert);
         return raw;
+    }
+
+    pub fn setReadTimeout(self: *RawConn, timeout_ms: u64) !void {
+        try net.setStreamReadTimeout(self.stream, timeout_ms);
+        const old_timeout_ms = self.read_timeout_ms;
+        self.read_timeout_ms = timeout_ms;
+        if ((old_timeout_ms == 0) != (timeout_ms == 0)) {
+            // Switch the I/O backend while preserving any buffered input.
+            self.stream_reader.io = net.readerWithTimeout(
+                self.stream,
+                &self.socket_read_buf,
+                &self.read_timeout_ms,
+            ).io;
+        }
     }
 
     pub fn startTls(self: *RawConn, tls_host: []const u8, ignore_unsafe_cert: bool) !void {
         if (self.tls_client != null) return error.TlsAlreadyStarted;
         if (std.http.Client.disable_tls) return error.TlsInitializationFailed;
+        const tls_bufs = try self.allocator.create(TlsBuffers);
+        errdefer self.allocator.destroy(tls_bufs);
+        var random_buffer: [std.crypto.tls.Client.Options.entropy_len]u8 = undefined;
+        std.Options.debug_io.random(&random_buffer);
         if (ignore_unsafe_cert) {
-            var random_buffer: [std.crypto.tls.Client.Options.entropy_len]u8 = undefined;
-            std.Options.debug_io.random(&random_buffer);
             self.tls_client = std.crypto.tls.Client.init(
                 &self.stream_reader.interface,
                 &self.stream_writer.interface,
                 .{
                     .host = .{ .explicit = tls_host },
                     .ca = .{ .no_verification = {} },
-                    .read_buffer = self.tls_read_buf[0..],
-                    .write_buffer = self.tls_write_buf[0..],
+                    .read_buffer = tls_bufs.read_buf[0..],
+                    .write_buffer = tls_bufs.write_buf[0..],
                     .entropy = &random_buffer,
                     .realtime_now = std.Io.Timestamp.now(std.Options.debug_io, .real),
                     .allow_truncation_attacks = true,
                 },
             ) catch |err| {
+                if (compat.isShutdownRequested()) return error.ShutdownRequested;
                 debug.log("tls handshake failed host={s} verify=off: {s}", .{ tls_host, @errorName(err) });
                 return err;
             };
         } else {
-            var random_buffer: [std.crypto.tls.Client.Options.entropy_len]u8 = undefined;
-            std.Options.debug_io.random(&random_buffer);
-            var ca_bundle = loadCaBundle() catch |err| {
+            _ = ensureCaBundle() catch |err| {
                 debug.log("tls ca bundle load failed host={s}: {s}", .{ tls_host, @errorName(err) });
                 return err;
             };
-            defer ca_bundle.deinit(std.heap.page_allocator);
-            var ca_bundle_lock: std.Io.RwLock = .init;
             self.tls_client = std.crypto.tls.Client.init(
                 &self.stream_reader.interface,
                 &self.stream_writer.interface,
@@ -155,19 +194,21 @@ pub const RawConn = struct {
                         .gpa = std.heap.page_allocator,
                         .io = std.Options.debug_io,
                         .lock = &ca_bundle_lock,
-                        .bundle = &ca_bundle,
+                        .bundle = &cached_ca_bundle,
                     } },
-                    .read_buffer = self.tls_read_buf[0..],
-                    .write_buffer = self.tls_write_buf[0..],
+                    .read_buffer = tls_bufs.read_buf[0..],
+                    .write_buffer = tls_bufs.write_buf[0..],
                     .entropy = &random_buffer,
                     .realtime_now = std.Io.Timestamp.now(std.Options.debug_io, .real),
                     .allow_truncation_attacks = true,
                 },
             ) catch |err| {
+                if (compat.isShutdownRequested()) return error.ShutdownRequested;
                 debug.log("tls handshake failed host={s} verify=on: {s}", .{ tls_host, @errorName(err) });
                 return err;
             };
         }
+        self.tls_bufs = tls_bufs;
     }
 
     pub fn shutdown(self: *RawConn) void {
@@ -175,8 +216,14 @@ pub const RawConn = struct {
         net.close(self.stream);
     }
 
+    /// Wake the terminal reader/writer without releasing their live fd.
+    pub fn interrupt(self: *RawConn) void {
+        self.stream.shutdown(std.Options.debug_io, .both) catch {};
+    }
+
     pub fn close(self: *RawConn) void {
         self.shutdown();
+        if (self.tls_bufs) |tls_bufs| self.allocator.destroy(tls_bufs);
         self.allocator.destroy(self);
     }
 
@@ -195,6 +242,31 @@ pub const RawConn = struct {
         try self.stream_writer.interface.flush();
     }
 };
+
+fn caBundleIsFresh() bool {
+    const loaded_ms = cached_ca_bundle_loaded_ms orelse return false;
+    return cached_ca_bundle.map.count() != 0 and
+        compat.monotonicMilliTimestamp() - loaded_ms < ca_bundle_ttl_ms;
+}
+
+fn ensureCaBundle() !bool {
+    const io = std.Options.debug_io;
+    {
+        try ca_bundle_lock.lockShared(io);
+        defer ca_bundle_lock.unlockShared(io);
+        if (caBundleIsFresh()) return false;
+    }
+
+    try ca_bundle_lock.lock(io);
+    defer ca_bundle_lock.unlock(io);
+    if (caBundleIsFresh()) return false;
+
+    var previous_bundle = try loadCaBundle();
+    std.mem.swap(std.crypto.Certificate.Bundle, &cached_ca_bundle, &previous_bundle);
+    cached_ca_bundle_loaded_ms = compat.monotonicMilliTimestamp();
+    previous_bundle.deinit(std.heap.page_allocator);
+    return true;
+}
 
 fn loadCaBundle() !std.crypto.Certificate.Bundle {
     if (std.http.Client.disable_tls) return error.TlsInitializationFailed;
@@ -278,6 +350,18 @@ pub fn rescanCaBundleForTest() !void {
     defer bundle.deinit(std.heap.page_allocator);
 }
 
+pub fn refreshCaBundleForTest(age_ms: i64) !bool {
+    {
+        const io = std.Options.debug_io;
+        try ca_bundle_lock.lock(io);
+        defer ca_bundle_lock.unlock(io);
+        if (cached_ca_bundle_loaded_ms != null) {
+            cached_ca_bundle_loaded_ms = compat.monotonicMilliTimestamp() - age_ms;
+        }
+    }
+    return ensureCaBundle();
+}
+
 pub fn resolveAddresses(
     allocator: std.mem.Allocator,
     host: []const u8,
@@ -285,6 +369,16 @@ pub fn resolveAddresses(
     custom_dns: []const u8,
 ) ![]net.Address {
     return dns.resolveHost(allocator, host, port, custom_dns);
+}
+
+pub fn resolveAddressesUntil(
+    allocator: std.mem.Allocator,
+    host: []const u8,
+    port: u16,
+    custom_dns: []const u8,
+    deadline_ms: i64,
+) ![]net.Address {
+    return dns.resolveHostUntil(allocator, host, port, custom_dns, deadline_ms);
 }
 
 pub fn familyMatches(addr: net.Address, family: AddressFamily) bool {
